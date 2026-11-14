@@ -392,6 +392,12 @@ pub async fn read_focused_pane(session: &str) -> Result<String> {
         .to_string())
 }
 
+/// Printed by the bootstrap wrapper once `claude` returns (see
+/// `session::render_bootstrap`). The typed command never contains this exact
+/// text (it is assembled by printf at run time), so seeing it in the pane
+/// means CC really exited.
+pub const EXIT_MARKER: &str = "[po-k] claude exited";
+
 /// CC's REPL input box renders as a line beginning with `❯` (U+276F). No shell
 /// prompt in our setup (`exec claude` replaces a bash/fish shell) emits that
 /// glyph at the start of a line, so its presence is a reliable "CC has booted

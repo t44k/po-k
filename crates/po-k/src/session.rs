@@ -220,9 +220,16 @@ async fn spawn_inner(state: &AppState, name: String, req: SpawnRequest) -> Resul
         agent: req.agent.as_deref(),
         system_prompt_file: system_prompt_path.as_deref(),
     };
+    // The pane runs the user's login shell (fish, zsh, bash…), so the POSIX
+    // bootstrap is written to a file and the pane only gets a one-line,
+    // shell-independent `exec sh <file>` — never the POSIX text itself.
     let cmd = render_bootstrap(&spec);
-    tracing::info!(sid = %sid, zellij = %zellij_session, cmd = %cmd, "bootstrapping CC in pane");
-    zellij::write_to_focused_pane(&zellij_session, &format!("{cmd}\n")).await?;
+    let boot_path = session_dir.join("bootstrap.sh");
+    std::fs::write(&boot_path, format!("{cmd}\n"))
+        .with_context(|| format!("writing {}", boot_path.display()))?;
+    let line = render_launch_line(&boot_path)?;
+    tracing::info!(sid = %sid, zellij = %zellij_session, cmd = %cmd, line = %line, "bootstrapping CC in pane");
+    zellij::write_to_focused_pane(&zellij_session, &format!("{line}\n")).await?;
 
     let started_at = events_store::now_iso();
     let mcp_names: Vec<String> = req.mcp_servers.keys().cloned().collect();
@@ -417,7 +424,7 @@ pub fn render_bootstrap(spec: &BootstrapSpec) -> String {
             add_dirs.push(d);
         }
     }
-    let mut parts = vec![format!("cd {} &&", shell_quote(spec.cwd)), "exec claude".to_string()];
+    let mut parts = vec![format!("cd {} &&", shell_quote(spec.cwd)), "claude".to_string()];
     parts.push(format!("--session-id {}", spec.sid));
     for pd in spec.plugin_dirs {
         parts.push(format!("--plugin-dir {}", shell_quote(pd)));
@@ -443,7 +450,31 @@ pub fn render_bootstrap(spec: &BootstrapSpec) -> String {
     if let Some(a) = spec.agent {
         parts.push(format!("--agent {}", shell_quote(a)));
     }
-    parts.join(" ")
+    // Not `exec`: when claude exits (a bad flag, a crash, /exit) the pane must
+    // survive holding its final output, tagged with `zellij::EXIT_MARKER`, so
+    // `wait_for_cc_prompt` can report *why* instead of timing out on a dead
+    // pane. printf assembles the marker at run time so the echoed command
+    // line never matches it. `exec sleep` keeps the pane silent afterwards —
+    // no shell prompt that could be mistaken for CC's `❯`.
+    parts.push(format!(
+        "; s=$?; printf '\\n[po-k] claude %s\\n' \"exited with status $s\"; exec sleep infinity"
+    ));
+    // The wrapper tail starts with `;` and must hug the last flag.
+    let tail = parts.pop().unwrap_or_default();
+    format!("{}{}", parts.join(" "), tail)
+}
+
+/// The single line typed into the pane's interactive shell (any of fish, zsh,
+/// bash) to run the POSIX bootstrap script at `script`. `exec` is safe: the
+/// script itself ends in `exec sleep infinity`, so the pane outlives claude.
+/// The path is single-quoted; backslashes and single quotes are refused since
+/// fish and POSIX disagree on how to escape them inside quotes.
+pub fn render_launch_line(script: &Path) -> Result<String> {
+    let p = script.to_string_lossy();
+    if p.chars().any(|c| matches!(c, '\\' | '\'' | '\n' | '\r' | '\0')) {
+        anyhow::bail!("bootstrap script path {p:?} contains characters that are not shell-independent");
+    }
+    Ok(format!("exec sh {}", shell_quote(&p)))
 }
 
 /// Minimal POSIX single-quote shell escaper.
@@ -514,7 +545,9 @@ mod tests {
     #[test]
     fn bootstrap_contains_all_required_flags() {
         let bash = render_bootstrap(&spec("/workspace", &[]));
-        assert!(bash.starts_with("cd /workspace && exec claude"));
+        assert!(bash.starts_with("cd /workspace && claude "));
+        assert!(bash.ends_with("; exec sleep infinity"));
+        assert!(bash.contains("printf '\\n[po-k] claude %s\\n' \"exited with status $s\""));
         assert!(bash.contains("--session-id abc-123"));
         assert!(bash.contains("--model sonnet"));
         assert!(bash.contains("--effort medium"));
@@ -553,6 +586,92 @@ mod tests {
     fn bootstrap_quotes_paths_with_spaces() {
         let bash = render_bootstrap(&spec("/home/me/with space", &[]));
         assert!(bash.contains("'/home/me/with space'"));
+    }
+
+    #[test]
+    fn launch_line_is_plain_and_shell_independent() {
+        let l = render_launch_line(Path::new("/tmp/po-k/abc/bootstrap.sh")).unwrap();
+        assert_eq!(l, "exec sh /tmp/po-k/abc/bootstrap.sh");
+        let l = render_launch_line(Path::new("/tmp/with space/bootstrap.sh")).unwrap();
+        assert_eq!(l, "exec sh '/tmp/with space/bootstrap.sh'");
+        assert!(!l.contains("$?") && !l.contains(';'));
+        for bad in ["/tmp/a'b/x.sh", "/tmp/a\\b/x.sh", "/tmp/a\nb/x.sh"] {
+            assert!(render_launch_line(Path::new(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Run `line` in `shell` with a fake `claude` that records its argv and
+    /// exits 3; return (stdout, recorded argv). `sleep` is shimmed so the
+    /// wrapper's `exec sleep infinity` returns.
+    fn run_launch(shell: &str, cwd: &Path, model: &str, work: &Path) -> Option<(String, String, bool)> {
+        use std::os::unix::fs::PermissionsExt;
+        if std::process::Command::new(shell).arg("-c").arg("true").status().is_err() {
+            eprintln!("skipping: {shell} not installed");
+            return None;
+        }
+        let bin = work.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let argv = work.join("argv");
+        let write_exe = |name: &str, body: String| {
+            let f = bin.join(name);
+            std::fs::write(&f, body).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write_exe("claude", format!("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{}'\nexit 3\n", argv.display()));
+        write_exe("sleep", "#!/bin/sh\nexit 0\n".into());
+        let mut s = spec(cwd.to_str().unwrap(), &[]);
+        s.model = model;
+        let script = work.join("bootstrap.sh");
+        std::fs::write(&script, format!("{}\n", render_bootstrap(&s))).unwrap();
+        let line = render_launch_line(&script).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        // `--no-config` keeps the user's fish config from reordering PATH
+        // (which would run the real `claude`); bash `-c` reads no rc files.
+        let mut cmd = std::process::Command::new(shell);
+        if shell == "fish" {
+            cmd.arg("--no-config");
+        }
+        let out = cmd
+            .args(["-c", &line])
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        let rec = std::fs::read_to_string(&argv).unwrap_or_default();
+        Some((String::from_utf8_lossy(&out.stdout).into_owned(), rec, out.status.success()))
+    }
+
+    fn check_launch(shell: &str) {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("my dir");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let Some((out, argv, _)) = run_launch(shell, &cwd, "sonnet", tmp.path()) else { return };
+        assert!(out.contains("[po-k] claude exited with status 3"), "{shell}: {out:?}");
+        assert!(out.contains(crate::zellij::EXIT_MARKER), "{shell}: {out:?}");
+        assert!(argv.contains("--session-id\nabc-123\n"), "{shell}: {argv:?}");
+    }
+
+    #[test]
+    fn bootstrap_runs_under_bash() {
+        check_launch("bash");
+    }
+
+    #[test]
+    fn bootstrap_runs_under_fish() {
+        check_launch("fish");
+    }
+
+    #[test]
+    fn hostile_values_stay_inert_under_fish_and_bash() {
+        for shell in ["bash", "fish"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let cwd = tmp.path().join("it's $(touch pwned) `x` \\ d");
+            std::fs::create_dir_all(&cwd).unwrap();
+            let model = "m'; touch pwned; echo '$(touch pwned)\"";
+            let Some((out, argv, _)) = run_launch(shell, &cwd, model, tmp.path()) else { continue };
+            assert!(out.contains("exited with status 3"), "{shell}: {out:?}");
+            assert!(argv.contains(model), "{shell}: {argv:?}");
+            assert!(!tmp.path().join("pwned").exists() && !cwd.join("pwned").exists(), "{shell}: injection ran");
+        }
     }
 
     #[test]
