@@ -68,6 +68,7 @@ pub async fn recover_sessions(state: &AppState) -> Result<()> {
         let parse_list = |s: Option<&str>| -> Vec<String> {
             s.and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default()
         };
+        let (profile, autopilot) = session::parse_settings(row.settings.as_deref());
         let running = RunningSession {
             sid: row.sid.clone(),
             name: row.name.clone(),
@@ -86,6 +87,8 @@ pub async fn recover_sessions(state: &AppState) -> Result<()> {
             hooks_path: hooks_path.to_string_lossy().into_owned(),
             mcp_path: mcp_path.to_string_lossy().into_owned(),
             pid: row.pid,
+            profile,
+            autopilot,
         };
         state.sessions.insert(running).await;
         let _ = session::append_lifecycle_event(state, &row.sid, "cc_recovered", &json!({})).await;

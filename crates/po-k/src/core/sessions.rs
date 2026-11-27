@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{internal, CoreError, CoreResponse, CoreResult};
+use crate::autopilot::AutopilotConfig;
 use crate::defaults;
 use crate::profile::McpServer;
 use crate::session::{self, RunningSession, SpawnError, SpawnRequest};
@@ -55,6 +56,18 @@ pub struct CreateRequest {
     /// and wait depend on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bare: bool,
+    /// Named preset (see `GET /profiles`): fills every field this request
+    /// leaves unset; a `system_prompt` given here is appended after the
+    /// preset's. Built-in: `research` (fable, effort max, research method,
+    /// autopilot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Multi-round autonomy: after each turn po-k types the next round's
+    /// prompt itself until CC's final message carries `done_marker`, or the
+    /// round / time budget is spent. `{}` = defaults (24 rounds, 8 h). The
+    /// orchestrator is paged (`finished`) once, at the end of the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autopilot: Option<AutopilotConfig>,
 }
 
 impl CreateRequest {
@@ -79,6 +92,14 @@ pub fn validate(req: &CreateRequest) -> Result<(), CoreError> {
         if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
             return Err(bad(format!("name must match [A-Za-z0-9._-]+, got {name:?}")));
         }
+    }
+    if let Some(effort) = &req.effort {
+        if !defaults::EFFORTS.contains(&effort.as_str()) {
+            return Err(bad(format!("effort {effort:?} is not one of {:?}", defaults::EFFORTS)));
+        }
+    }
+    if let Some(ap) = &req.autopilot {
+        crate::autopilot::validate(ap).map_err(bad)?;
     }
     if let Some(pm) = &req.permission_mode {
         if !defaults::PERMISSION_MODES.contains(&pm.as_str()) {
@@ -123,7 +144,13 @@ pub fn validate(req: &CreateRequest) -> Result<(), CoreError> {
     Ok(())
 }
 
-pub async fn create(state: &AppState, req: CreateRequest) -> CoreResult<CoreResponse> {
+pub async fn create(state: &AppState, mut req: CreateRequest) -> CoreResult<CoreResponse> {
+    if let Some(name) = req.profile.clone() {
+        let loaded = crate::presets::load(&name)
+            .map_err(|e| bad(e.to_string()))?
+            .ok_or_else(|| bad(format!("profile {name:?} not found; GET /profiles lists the available ones")))?;
+        crate::presets::apply(&loaded.preset, &mut req);
+    }
     validate(&req)?;
     let spawn_req = SpawnRequest {
         cwd: req.cwd,
@@ -136,6 +163,8 @@ pub async fn create(state: &AppState, req: CreateRequest) -> CoreResult<CoreResp
         agent: req.agent,
         add_dirs: req.add_dirs,
         system_prompt: req.system_prompt,
+        profile: req.profile,
+        autopilot: req.autopilot,
     };
     match session::spawn(state, spawn_req).await {
         Ok(s) => Ok(CoreResponse::created(view_full(&s))),
@@ -169,6 +198,15 @@ pub async fn delete(state: &AppState, sid: &str) -> CoreResult<CoreResponse> {
     Ok(CoreResponse::ok(json!({ "ok": true, "session_id": sid })))
 }
 
+/// `GET /profiles`: the named presets visible on this box.
+pub fn profiles() -> CoreResult<CoreResponse> {
+    Ok(CoreResponse::ok(json!({
+        "profiles": crate::presets::list(),
+        "search_dirs": crate::presets::search_dirs().iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        "usage": "POST /sessions {\"profile\": \"<name>\", \"cwd\": ...}; explicit fields override the preset, a request system_prompt is appended after the preset's",
+    })))
+}
+
 pub fn view_full(s: &RunningSession) -> Value {
     json!({
         "session_id": s.sid,
@@ -185,6 +223,8 @@ pub fn view_full(s: &RunningSession) -> Value {
         "pid": s.pid,
         "hooks_path": s.hooks_path,
         "mcp_path": s.mcp_path,
+        "profile": s.profile,
+        "autopilot": s.autopilot,
     })
 }
 
@@ -205,7 +245,7 @@ mod tests {
         assert_eq!(s["required"], json!(["cwd"]));
         assert_eq!(s["additionalProperties"], false);
         let props = s["properties"].as_object().unwrap();
-        for key in ["cwd", "name", "model", "effort", "permission_mode", "plugins", "mcp_servers", "agent", "add_dirs", "system_prompt"] {
+        for key in ["cwd", "name", "model", "effort", "permission_mode", "plugins", "mcp_servers", "agent", "add_dirs", "system_prompt", "profile", "autopilot"] {
             assert!(props.contains_key(key), "schema lacks {key}");
         }
     }

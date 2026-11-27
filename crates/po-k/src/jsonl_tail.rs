@@ -347,6 +347,7 @@ mod tests {
                 mcp_servers: None,
                 permission_mode: None,
                 agent: None,
+                settings: None,
             },
         )
         .await
@@ -368,6 +369,8 @@ mod tests {
                 hooks_path: "/h".into(),
                 mcp_path: "/m".into(),
                 pid: None,
+                profile: None,
+                autopilot: None,
             })
             .await;
         (state, dir)

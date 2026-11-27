@@ -13,6 +13,10 @@ pub async fn create(State(state): State<AppState>, PokJson(body): PokJson<Create
     super::adapt(crate::core::sessions::create(&state, body).await)
 }
 
+pub async fn profiles() -> (StatusCode, Json<Value>) {
+    super::adapt(crate::core::sessions::profiles())
+}
+
 pub async fn list(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
     super::adapt(crate::core::sessions::list(&state).await)
 }

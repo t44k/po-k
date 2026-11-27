@@ -57,6 +57,7 @@ pub static ROUTES: &[RouteDoc] = &[
     RouteDoc { method: "GET", path: "/docs", auth: false, summary: "machine-readable API description: routes, JSON Schemas, defaults, webhook contract", query: &[], body: None, response: "{service, version, auth, defaults, routes[], schemas{}, ...}", mount: || get(docs::handler) },
     // ---- local sessions ----
     RouteDoc { method: "POST", path: "/sessions", auth: true, summary: "start a Claude Code session in a directory", query: &[], body: Some("create_session"), response: "201 session | 400 {error} | 409 {error, session_id}", mount: || post(sessions::create) },
+    RouteDoc { method: "GET", path: "/profiles", auth: true, summary: "session profiles: named create presets (built-in `research`) and where files are looked up", query: &[], body: None, response: "{profiles: [{name, source, description, model, effort, permission_mode, plugins, add_dirs, autopilot, system_prompt_chars}], search_dirs, usage}", mount: || get(sessions::profiles) },
     RouteDoc { method: "GET", path: "/sessions", auth: true, summary: "list running sessions", query: &[], body: None, response: "[session]", mount: || get(sessions::list) },
     RouteDoc { method: "GET", path: "/sessions/{id}", auth: true, summary: "one running session", query: &[], body: None, response: "session | 404", mount: || get(sessions::detail) },
     RouteDoc { method: "DELETE", path: "/sessions/{id}", auth: true, summary: "stop CC and remove its zellij session", query: &[], body: None, response: "{ok, session_id}", mount: || delete(sessions::delete) },

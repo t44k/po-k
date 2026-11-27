@@ -45,6 +45,11 @@ pub enum CoreError {
     Conflict { message: String, body: Value },
     #[error("{0}")]
     BadRequest(String),
+    /// 503: CC cannot take input right now — it exited, shows a picker, or
+    /// its pane is unreadable. `body` carries `reason` and the pane content
+    /// so the orchestrator can decide what to do.
+    #[error("{message}")]
+    NotReady { message: String, body: Value },
     #[allow(dead_code)] // part of the error taxonomy; reserved for long-poll timeouts
     #[error("operation timed out")]
     Timeout,
@@ -65,15 +70,17 @@ impl CoreError {
             CoreError::NotFound(_) => 404,
             CoreError::Conflict { .. } => 409,
             CoreError::BadRequest(_) => 400,
+            CoreError::NotReady { .. } => 503,
             CoreError::Timeout => 504,
             CoreError::Internal(_) => 500,
         }
     }
 
-    /// The JSON error body. For `Conflict`, merges the extra fields in.
+    /// The JSON error body. For `Conflict` and `NotReady`, merges the extra
+    /// fields in.
     pub fn body(&self) -> Value {
         match self {
-            CoreError::Conflict { message, body } => {
+            CoreError::Conflict { message, body } | CoreError::NotReady { message, body } => {
                 let mut obj = json!({ "error": message });
                 if let (Value::Object(o), Value::Object(extra)) = (&mut obj, body) {
                     for (k, v) in extra {

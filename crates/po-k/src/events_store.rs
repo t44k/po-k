@@ -48,6 +48,7 @@ const SESSION_MIGRATIONS: &[&str] = &[
     "ALTER TABLE sessions ADD COLUMN mcp_servers TEXT",
     "ALTER TABLE sessions ADD COLUMN permission_mode TEXT",
     "ALTER TABLE sessions ADD COLUMN agent TEXT",
+    "ALTER TABLE sessions ADD COLUMN settings TEXT", // JSON: {profile, autopilot}
 ];
 
 /// Connect (creating the file if missing) and apply the schema.
@@ -104,9 +105,12 @@ pub struct SessionRow {
     pub permission_mode: Option<String>,
     #[serde(default)]
     pub agent: Option<String>,
+    /// JSON `{profile, autopilot}` (see `session::settings_json`).
+    #[serde(default)]
+    pub settings: Option<String>,
 }
 
-const SESSION_COLS: &str = "sid, project, cwd, zellij_session, model, effort, started_at, ended_at, pid, last_event_seq, plugin_dir, plugins, mcp_servers, permission_mode, agent";
+const SESSION_COLS: &str = "sid, project, cwd, zellij_session, model, effort, started_at, ended_at, pid, last_event_seq, plugin_dir, plugins, mcp_servers, permission_mode, agent, settings";
 
 type SessionTuple = (
     String,
@@ -124,10 +128,11 @@ type SessionTuple = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
 );
 
 fn row_from_tuple(t: SessionTuple) -> SessionRow {
-    let (sid, name, cwd, zellij_session, model, effort, started_at, ended_at, pid, last_event_seq, plugin_dir, plugins, mcp_servers, permission_mode, agent) = t;
+    let (sid, name, cwd, zellij_session, model, effort, started_at, ended_at, pid, last_event_seq, plugin_dir, plugins, mcp_servers, permission_mode, agent, settings) = t;
     SessionRow {
         sid,
         name,
@@ -144,13 +149,14 @@ fn row_from_tuple(t: SessionTuple) -> SessionRow {
         mcp_servers,
         permission_mode,
         agent,
+        settings,
     }
 }
 
 pub async fn insert_session(db: &Db, row: &SessionRow) -> Result<()> {
     sqlx::query(
-        r#"INSERT INTO sessions (sid, project, cwd, zellij_session, model, effort, started_at, pid, last_event_seq, plugin_dir, plugins, mcp_servers, permission_mode, agent)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"#,
+        r#"INSERT INTO sessions (sid, project, cwd, zellij_session, model, effort, started_at, pid, last_event_seq, plugin_dir, plugins, mcp_servers, permission_mode, agent, settings)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"#,
     )
     .bind(&row.sid)
     .bind(&row.name)
@@ -166,6 +172,7 @@ pub async fn insert_session(db: &Db, row: &SessionRow) -> Result<()> {
     .bind(&row.mcp_servers)
     .bind(&row.permission_mode)
     .bind(&row.agent)
+    .bind(&row.settings)
     .execute(db)
     .await
     .context("INSERT INTO sessions")?;
@@ -378,6 +385,29 @@ pub async fn current_cursor(db: &Db, sid: &str) -> Result<Option<i64>> {
     Ok(row.map(|(seq,)| seq))
 }
 
+/// Number of events of one kind for a session (autopilot round accounting).
+pub async fn count_events_of_kind(db: &Db, sid: &str, kind: &str) -> Result<i64> {
+    let row: (i64,) = sqlx::query_as(r#"SELECT COUNT(*) FROM events WHERE sid = ?1 AND kind = ?2"#)
+        .bind(sid)
+        .bind(kind)
+        .fetch_one(db)
+        .await
+        .context("SELECT COUNT(*) FROM events")?;
+    Ok(row.0)
+}
+
+/// Timestamp of the earliest event of one kind for a session.
+pub async fn first_event_ts(db: &Db, sid: &str, kind: &str) -> Result<Option<String>> {
+    let row: Option<(String,)> =
+        sqlx::query_as(r#"SELECT ts FROM events WHERE sid = ?1 AND kind = ?2 ORDER BY seq ASC LIMIT 1"#)
+            .bind(sid)
+            .bind(kind)
+            .fetch_optional(db)
+            .await
+            .context("SELECT first ts FROM events")?;
+    Ok(row.map(|(ts,)| ts))
+}
+
 /// Sessions po-k still thinks are running (`ended_at IS NULL`). The recovery
 /// pass on startup walks these and reconciles them against zellij.
 pub async fn unended_sessions(db: &Db) -> Result<Vec<SessionRow>> {
@@ -474,6 +504,11 @@ pub fn iso_in(secs: i64) -> String {
     chrono_lite::iso(t)
 }
 
+/// Epoch seconds of a timestamp this crate wrote (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn parse_iso(s: &str) -> Option<u64> {
+    chrono_lite::parse(s)
+}
+
 mod chrono_lite {
     //! Tiny no-dep ISO-8601 formatter. Year/month/day from epoch seconds via
     //! the proleptic Gregorian calendar (1970-2106 safe).
@@ -488,6 +523,35 @@ mod chrono_lite {
             "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
             y, m, d, hour, minute, second
         )
+    }
+
+    /// Inverse of [`iso`] for the exact shape it writes; fractional seconds
+    /// and offsets are not accepted.
+    pub fn parse(s: &str) -> Option<u64> {
+        let s = s.trim();
+        let b = s.as_bytes();
+        if b.len() != 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' || b[19] != b'Z' {
+            return None;
+        }
+        let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+        let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+        let (hh, mm, ss) = (num(11..13)?, num(14..16)?, num(17..19)?);
+        if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+            return None;
+        }
+        let days = days_from_civil(y, m as u32, d as u32);
+        let secs = days * 86_400 + hh * 3600 + mm * 60 + ss;
+        (secs >= 0).then_some(secs as u64)
+    }
+
+    fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+        let y = if m <= 2 { y - 1 } else { y };
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = (y - era * 400) as i64;
+        let mp = (m as i64 + 9) % 12;
+        let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + doe - 719_468
     }
 
     fn days_to_ymd(days: i64) -> (i64, u32, u32) {
@@ -545,6 +609,7 @@ mod tests {
             mcp_servers: None,
             permission_mode: None,
             agent: None,
+            settings: None,
         }
     }
 
@@ -738,5 +803,16 @@ mod tests {
         assert_eq!(tail.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![1, 3, 5]);
         let tail2 = select_messages_tail(&db, "t4", 2).await.unwrap();
         assert_eq!(tail2.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![3, 5]);
+    }
+
+    #[test]
+    fn parse_iso_round_trips_what_iso_writes() {
+        for epoch in [0u64, 951_782_400, 1_777_777_777, 4_102_444_800] {
+            let text = chrono_lite::iso(epoch);
+            assert_eq!(parse_iso(&text), Some(epoch), "{text}");
+        }
+        assert_eq!(parse_iso("2026-09-09T10:00:00Z"), Some(1_788_948_000));
+        assert_eq!(parse_iso("2026-09-09 10:00:00"), None);
+        assert_eq!(parse_iso("garbage"), None);
     }
 }

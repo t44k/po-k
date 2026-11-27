@@ -395,41 +395,149 @@ pub async fn read_focused_pane(session: &str) -> Result<String> {
 /// Printed by the bootstrap wrapper once `claude` returns (see
 /// `session::render_bootstrap`). The typed command never contains this exact
 /// text (it is assembled by printf at run time), so seeing it in the pane
-/// means CC really exited.
+/// means CC really exited — its last output, typically the startup error,
+/// sits right above it.
 pub const EXIT_MARKER: &str = "[po-k] claude exited";
 
-/// CC's REPL input box renders as a line beginning with `❯` (U+276F). No shell
-/// prompt in our setup (`exec claude` replaces a bash/fish shell) emits that
-/// glyph at the start of a line, so its presence is a reliable "CC has booted
-/// and is ready to accept input" signal.
 /// Pane text that means a modal menu is open rather than the input prompt.
 /// The first-run trust dialog also uses `❯` as its selection arrow, and typing
-/// a prompt into it would pick "No, exit".
-const MENU_MARKERS: &[&str] = &["Enter to confirm", "Esc to cancel", "trust this folder"];
+/// a prompt into it would pick "No, exit"; pickers (model, AskUserQuestion,
+/// permission) likewise swallow typed text as menu input.
+const MENU_MARKERS: &[&str] = &[
+    "Enter to confirm",
+    "Esc to cancel",
+    "trust this folder",
+    "Enter to select",
+    "Use arrow keys",
+    "Select model",
+];
 
-/// The input prompt is a line starting with `❯` (CC may show a placeholder
-/// hint after it), as long as no modal menu is on screen.
-pub(crate) fn shows_cc_prompt(content: &str) -> bool {
-    if MENU_MARKERS.iter().any(|m| content.contains(m)) {
-        return false;
-    }
-    content.lines().any(|l| l.trim_start().starts_with('❯'))
+/// What the focused pane is showing, from CC's point of view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneState {
+    /// CC's `❯` input prompt is visible: it will accept typed text.
+    Prompt,
+    /// CC is running (a turn, or still booting): no prompt, no menu.
+    Busy,
+    /// A native TUI picker is open; answer it with keys, not text.
+    Modal,
+    /// The `claude` process has exited; the pane holds its final output.
+    Exited,
 }
 
+impl PaneState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PaneState::Prompt => "prompt",
+            PaneState::Busy => "busy",
+            PaneState::Modal => "modal",
+            PaneState::Exited => "exited",
+        }
+    }
+}
+
+/// CC's REPL input box renders as a line beginning with `❯` (U+276F). No shell
+/// prompt in our setup (the bootstrap pane runs `sh`, then `sleep`) emits that
+/// glyph at the start of a line, so its presence — with no menu on screen —
+/// is a reliable "CC has booted and is ready to accept input" signal.
+pub(crate) fn classify_pane(content: &str) -> PaneState {
+    if content.contains(EXIT_MARKER) {
+        return PaneState::Exited;
+    }
+    if MENU_MARKERS.iter().any(|m| content.contains(m)) {
+        return PaneState::Modal;
+    }
+    if content.lines().any(|l| l.trim_start().starts_with('❯')) {
+        return PaneState::Prompt;
+    }
+    PaneState::Busy
+}
+
+/// The input prompt is a line starting with `❯` (CC may show a placeholder
+/// hint after it), as long as no modal menu is on screen and CC is alive.
+pub(crate) fn shows_cc_prompt(content: &str) -> bool {
+    classify_pane(content) == PaneState::Prompt
+}
+
+/// Why [`wait_for_cc_prompt`] gave up. `reason` is a stable machine-readable
+/// tag; `pane` is the last screen content read, so the caller can show the
+/// orchestrator what CC is actually doing and let it decide (answer a picker
+/// with keys, restart a dead session, keep waiting).
+#[derive(Debug)]
+pub struct PromptWaitError {
+    /// `cc_exited` | `modal` | `timeout` | `pane_unreadable`
+    pub reason: &'static str,
+    pub pane: String,
+    pub message: String,
+}
+
+impl std::fmt::Display for PromptWaitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PromptWaitError {}
+
+/// Consecutive pane-read failures before the pane counts as gone (the zellij
+/// session died or lost its terminal pane). At 250 ms polls this is ~1 s.
+const PANE_READ_FAILURES: u32 = 4;
+
 /// Poll the focused pane until CC's `❯` prompt is visible — i.e. the REPL has
-/// finished booting and will accept input. Input typed before this point is
-/// silently dropped, and CC only writes its transcript JSONL after the first
-/// *submitted* prompt, so callers must gate input on this.
-pub async fn wait_for_cc_prompt(session: &str, total: Duration) -> Result<()> {
+/// finished booting (or finished its turn) and will accept input. Input typed
+/// before this point is silently dropped, and CC only writes its transcript
+/// JSONL after the first *submitted* prompt, so callers must gate input on this.
+///
+/// Fails fast, with the pane content attached, when waiting cannot succeed:
+/// CC exited (`cc_exited`), a picker is open (`modal`), or the pane cannot be
+/// read at all (`pane_unreadable`). Only a CC that is genuinely busy runs the
+/// full `total` and ends in `timeout`.
+pub async fn wait_for_cc_prompt(session: &str, total: Duration) -> Result<(), PromptWaitError> {
     let deadline = std::time::Instant::now() + total;
+    let mut last_pane = String::new();
+    let mut read_failures = 0u32;
     loop {
-        if let Ok(content) = read_focused_pane(session).await {
-            if shows_cc_prompt(&content) {
-                return Ok(());
+        match read_focused_pane(session).await {
+            Ok(content) => {
+                read_failures = 0;
+                match classify_pane(&content) {
+                    PaneState::Prompt => return Ok(()),
+                    PaneState::Exited => {
+                        return Err(PromptWaitError {
+                            reason: "cc_exited",
+                            message: format!("CC exited in {session:?}; its last output is in `pane`"),
+                            pane: content,
+                        })
+                    }
+                    PaneState::Modal => {
+                        return Err(PromptWaitError {
+                            reason: "modal",
+                            message: format!(
+                                "CC in {session:?} shows a picker, not the input prompt; answer it with /keys (see `pane`)"
+                            ),
+                            pane: content,
+                        })
+                    }
+                    PaneState::Busy => last_pane = content,
+                }
+            }
+            Err(e) => {
+                read_failures += 1;
+                if read_failures >= PANE_READ_FAILURES {
+                    return Err(PromptWaitError {
+                        reason: "pane_unreadable",
+                        message: format!("cannot read CC's pane in {session:?} ({e:#}); the zellij session is probably gone"),
+                        pane: last_pane,
+                    });
+                }
             }
         }
         if std::time::Instant::now() >= deadline {
-            anyhow::bail!("CC input prompt (❯) not visible in {session:?} after {total:?}");
+            return Err(PromptWaitError {
+                reason: "timeout",
+                message: format!("CC input prompt (❯) not visible in {session:?} after {total:?}; CC is still busy (see `pane`)"),
+                pane: last_pane,
+            });
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -487,5 +595,31 @@ mod tests {
         assert!(!shows_cc_prompt(" Security guide\n\n ❯ No, exit\n   Yes, I trust this folder\n\n Enter to confirm · Esc to cancel"));
         // The real prompt may carry a placeholder hint.
         assert!(shows_cc_prompt("────\n❯\u{a0}Try \"write a test for <filepath>\"   \n────\n  ⏵⏵ bypass permissions on"));
+    }
+
+    #[test]
+    fn classifies_pane_states() {
+        assert_eq!(classify_pane("──\n❯\u{a0}Try \"fix typecheck errors\"\n──"), PaneState::Prompt);
+        assert_eq!(classify_pane("● Reading files…\n  esc to interrupt"), PaneState::Busy);
+        assert_eq!(classify_pane(""), PaneState::Busy);
+        // Pickers beat the prompt glyph: `❯` is their selection arrow.
+        assert_eq!(
+            classify_pane("Select model\n ❯ 1. Fable 5.1\n   2. Opus 5\n Enter to confirm · Esc to cancel"),
+            PaneState::Modal
+        );
+        assert_eq!(classify_pane(" ❯ No, exit\n   Yes, I trust this folder"), PaneState::Modal);
+        // The wrapper's marker wins over everything: CC is gone.
+        assert_eq!(
+            classify_pane("--agent 'x' not found. Available agents: claude, Explore\n\n[po-k] claude exited with status 1\n"),
+            PaneState::Exited
+        );
+        // The typed bootstrap line must not look like the marker.
+        let typed = crate::session::render_bootstrap(&crate::session::BootstrapSpec {
+            cwd: "/workspace", sid: "s", model: "fable", effort: "xhigh", permission_mode: "bypassPermissions",
+            disable_slash_commands: true, add_dirs: &[], mcp_config: std::path::Path::new("/m"),
+            settings: std::path::Path::new("/h"), plugin_dirs: &[], plugin_urls: &[], agent: None, system_prompt_file: None,
+        });
+        assert!(!typed.contains(EXIT_MARKER), "{typed}");
+        assert_eq!(classify_pane(&format!("$ {typed}\n")), PaneState::Busy);
     }
 }

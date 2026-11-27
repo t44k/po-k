@@ -45,6 +45,10 @@ pub struct RunningSession {
     pub mcp_path: String,
     /// Resolved asynchronously after CC starts. Always None today.
     pub pid: Option<i64>,
+    /// Preset the session was created from, if any.
+    pub profile: Option<String>,
+    /// Multi-round autonomy settings (see `crate::autopilot`).
+    pub autopilot: Option<crate::autopilot::AutopilotConfig>,
 }
 
 #[derive(Clone, Default)]
@@ -101,6 +105,25 @@ pub struct SpawnRequest {
     pub agent: Option<String>,
     pub add_dirs: Vec<String>,
     pub system_prompt: Option<String>,
+    /// Preset the request named (informational; already applied).
+    pub profile: Option<String>,
+    pub autopilot: Option<crate::autopilot::AutopilotConfig>,
+}
+
+/// The `sessions.settings` JSON column: per-session options that are neither
+/// CC flags nor v1 columns (`profile`, `autopilot`).
+pub fn settings_json(profile: Option<&str>, autopilot: Option<&crate::autopilot::AutopilotConfig>) -> Option<String> {
+    if profile.is_none() && autopilot.is_none() {
+        return None;
+    }
+    serde_json::to_string(&json!({ "profile": profile, "autopilot": autopilot })).ok()
+}
+
+pub fn parse_settings(raw: Option<&str>) -> (Option<String>, Option<crate::autopilot::AutopilotConfig>) {
+    let Some(v) = raw.and_then(|s| serde_json::from_str::<Value>(s).ok()) else { return (None, None) };
+    let profile = v.get("profile").and_then(Value::as_str).map(str::to_string);
+    let autopilot = v.get("autopilot").filter(|a| !a.is_null()).and_then(|a| serde_json::from_value(a.clone()).ok());
+    (profile, autopilot)
 }
 
 /// Directory basename → session name (`[A-Za-z0-9_-]`, else `-`).
@@ -201,6 +224,18 @@ async fn spawn_inner(state: &AppState, name: String, req: SpawnRequest) -> Resul
         Err(e) => tracing::warn!(cwd = %req.cwd, error = %e, "could not pre-trust directory; CC may show its trust dialog"),
     }
 
+    // Fable spends usage credits; CC asks for consent before the first send
+    // and refuses to send until answered. Record the consent up front so an
+    // autonomous fable session never stalls on that dialog (see `cc_trust`).
+    if model.starts_with("fable") {
+        match crate::cc_trust::ensure_fable_consent() {
+            Ok(Some(true)) => tracing::info!("recorded Fable usage-credits consent in ~/.claude.json"),
+            Ok(Some(false)) => {}
+            Ok(None) => tracing::warn!("~/.claude.json has no oauthAccount; CC may show its Fable usage-credits picker (answer it with /keys)"),
+            Err(e) => tracing::warn!(error = %e, "could not pre-record Fable consent; CC may show its usage-credits picker"),
+        }
+    }
+
     zellij::ensure_session(&zellij_session)
         .await
         .with_context(|| format!("ensuring zellij session {zellij_session:?}"))?;
@@ -249,6 +284,7 @@ async fn spawn_inner(state: &AppState, name: String, req: SpawnRequest) -> Resul
         mcp_servers: serde_json::to_string(&mcp_names).ok(),
         permission_mode: Some(permission_mode.clone()),
         agent: req.agent.clone(),
+        settings: settings_json(req.profile.as_deref(), req.autopilot.as_ref()),
     };
     events_store::insert_session(&state.db, &row).await?;
 
@@ -266,6 +302,8 @@ async fn spawn_inner(state: &AppState, name: String, req: SpawnRequest) -> Resul
             "plugins": req.plugins,
             "mcp_servers": mcp_names,
             "agent": req.agent,
+            "profile": req.profile,
+            "autopilot": req.autopilot,
         }),
     )
     .await?;
@@ -285,6 +323,8 @@ async fn spawn_inner(state: &AppState, name: String, req: SpawnRequest) -> Resul
         hooks_path: hooks_path.to_string_lossy().into_owned(),
         mcp_path: mcp_path.to_string_lossy().into_owned(),
         pid: None,
+        profile: req.profile,
+        autopilot: req.autopilot,
     };
     state.sessions.insert(running.clone()).await;
 
@@ -700,6 +740,8 @@ mod tests {
             hooks_path: "/h".into(),
             mcp_path: "/m".into(),
             pid: None,
+            profile: None,
+            autopilot: None,
         }
     }
 

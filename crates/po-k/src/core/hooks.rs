@@ -86,13 +86,23 @@ pub async fn ingest(
     event: &str,
     payload: Value,
 ) -> CoreResult<CoreResponse> {
-    if state.sessions.get(sid).await.is_none() {
+    let Some(running) = state.sessions.get(sid).await else {
         return Err(CoreError::not_found(sid));
-    }
+    };
     let mut payload = payload;
-    let kind = remap_kind(hook_kind(event), &payload);
+    let mut kind = remap_kind(hook_kind(event), &payload);
     if kind == "permission_prompt" {
         enrich_permission_prompt(state, sid, &mut payload).await;
+    }
+    // Autopilot: a turn boundary mid-run is recorded as `autopilot_round` (the
+    // session stays `working`) and the next prompt is scheduled; the last one
+    // stays a `stop`. See `crate::autopilot`.
+    if kind == "stop" {
+        if let Some(cfg) = running.autopilot.as_ref() {
+            let (k, p) = crate::autopilot::on_stop(state, sid, cfg, &running.started_at, payload).await;
+            kind = k;
+            payload = p;
+        }
     }
     let seq = super::events::record(state, sid, &kind, &payload)
         .await

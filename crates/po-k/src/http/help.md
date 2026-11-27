@@ -64,13 +64,19 @@ carries everything.
     "linear": {"command": "node", "args": ["/opt/linear-mcp/index.js"], "env": {"LINEAR_TOKEN": "${LINEAR_TOKEN}"}},
     "docs":   {"type": "http", "url": "https://mcp.example.com/mcp", "headers": {"Authorization": "Bearer ${DOCS_TOKEN}"}}
   },
-  "agent": "lead-reviewer",                     // --agent, must exist in a loaded plugin
+  "agent": "lead-reviewer",                     // --agent: an agent NAME defined by a loaded plugin — never a path
   "add_dirs": ["/other/repo"],                  // extra --add-dir; cwd is always included
-  "system_prompt": "You are reviewing PR 42."   // --append-system-prompt-file
+  "system_prompt": "You are reviewing PR 42.",  // --append-system-prompt-file
+  "profile": "research",                        // named preset (GET /profiles); fills fields left unset here
+  "autopilot": {"max_rounds": 24, "max_hours": 8} // multi-round autonomy, see below ({} = defaults)
 }
 ```
 
 Rules: `plugins` are absolute paths that exist on the box, or `http(s)` URLs.
+`/zirzen/base/plugins/<name>` is per project template — the `linear` plugin
+is only available for the **sapi** project; never pass it for other projects.
+A wrong `agent` or plugin makes CC exit at startup — the first
+`POST /messages` then returns `503 {"reason": "cc_exited", "pane": ...}`.
 `mcp_servers` entries need a `command` (stdio) or a `url` (`type: http|sse`);
 the name `po-k` is reserved. `bare: true` is rejected (it disables the hooks
 status depends on). Unknown fields → 400.
@@ -92,6 +98,55 @@ trusted in `~/.claude.json` so CC's first-run "trust this folder?" dialog never
 blocks a session in a new directory. Plugins provide agents, skills, CLAUDE.md
 and their own `.mcp.json`; `GET /sessions/{id}/capabilities` shows what loaded.
 
+### Profiles — `GET /profiles`
+A profile is a named create preset. `POST /sessions {"profile": "research", "cwd": ...}`
+fills every field the request leaves unset (model, effort, permission_mode,
+plugins, add_dirs, system_prompt, autopilot); explicit fields win, and a
+request `system_prompt` is appended after the preset's. Lookup:
+`~/.config/po-k/profiles/<name>.json` on the box, then
+`/zirzen/base/po-k/profiles/<name>.json` (fleet-wide base layer), then the
+built-ins. A file has the same shape as the fields above plus `description`.
+
+Built-in **`research`**: `fable`, effort `max`, `bypassPermissions`, the
+one-variable-at-a-time research method as system prompt (frame → baseline with
+noise band → one hypothesis / one change / same measurement / keep-or-revert per
+round, lab notebook at `research/NOTEBOOK.md`, experiments under
+`research/experiments/`, stop rule, `RESEARCH COMPLETE` as the final line), and
+autopilot with 24 rounds / 8 hours. Typical use: create with the profile, then
+`POST /messages` with the research question, metric and constraints; poll
+`/status` (its `autopilot` block shows rounds and elapsed time) or arm a watch
+and you are paged **once**, when the run ends. The notebook is the deliverable.
+
+### Autopilot — `autopilot` on the create request
+CC works in turns and stops after each one; autopilot makes po-k type the next
+round's prompt itself. Fields (all optional; `{}` = defaults):
+
+| field | default | meaning |
+|---|---|---|
+| `max_rounds` | 24 | turns in the whole run, counting the first prompt |
+| `max_hours` | 8 | wall-clock budget from the first prompt |
+| `continue_prompt` | research continuation | typed at every round after the first; placeholders `{round}` `{max_rounds}` `{elapsed_hours}` `{max_hours}` `{done_marker}` |
+| `done_marker` | `RESEARCH COMPLETE` | CC ends the run early by putting this in its final message |
+| `pause_secs` | 5 | wait between a turn boundary and the next prompt |
+
+At each `stop` po-k decides: marker present → done; `max_rounds` reached →
+done; `max_hours` exceeded → done; otherwise the boundary is recorded as an
+`autopilot_round` event (payload = the stop payload plus `autopilot.round`,
+`next_prompt`) and the session **stays `working`** — no `finished`
+notification, no `/wait` wake-up. The final boundary is a normal `stop` whose
+payload carries `autopilot: {done: true, reason, rounds, elapsed_secs}`,
+preceded by an `autopilot_done` event, so a watch pages you exactly once. If
+the next prompt cannot be typed (CC exited, a picker is open, CC still busy
+after 120 s) po-k records `autopilot_error` and then the `stop`, handing
+control back (`send_failed` carries the pane). Pickers and permission prompts
+mid-run still surface as `needs_input` as usual.
+
+Fable note: CC asks for consent before Fable spends usage credits and will not
+send until answered. For every `fable` session po-k pre-records that consent in
+`~/.claude.json` (`fableOverageConsentV2`, keyed by the box's `oauthAccount`)
+so autonomous runs never stall on the dialog; the box must have logged-in
+account data for this to work (otherwise answer the picker with `/keys`).
+
 ### `GET /sessions` · `GET /sessions/{id}` · `DELETE /sessions/{id}`
 List running sessions / one session / tear down (`/exit` into CC, kill the
 zellij session, mark ended, append `cc_exited`). `DELETE` → `{"ok": true, "session_id"}`.
@@ -105,6 +160,18 @@ zellij session, mark ended, append `cc_exited`). `DELETE` → `{"ok": true, "ses
 Waits for CC's `❯` prompt (up to 120 s), captures the event cursor **before**
 typing, types the text, then Enter. The returned `cursor` is the **boundary
 cursor** to arm `/wait` with.
+
+**503** when CC cannot take text — `{"error", "reason", "pane", "session_ended"}`:
+
+| `reason` | meaning | what to do |
+|---|---|---|
+| `cc_exited` | the `claude` process ended (bad flag, crash, `/exit`); `pane` holds its last output; the session is torn down (`session_ended: true`) | read `pane`, fix the create request, create a new session |
+| `modal` | a native picker is open (model/trust/permission/AskUserQuestion); `pane` shows it | answer with `POST .../keys` |
+| `timeout` | CC is still busy after 120 s; `pane` is the current screen | `/wait` for the turn to end, or `/interrupt` |
+| `pane_unreadable` | the zellij pane cannot be read (session gone) | `DELETE` and recreate |
+
+Every 503 also appends a `send_failed` event (`payload.text` = the undelivered
+message, plus `reason`, `pane`) so the attempt is queryable via `/events`.
 
 ### `POST /sessions/{id}/interrupt` — send ESC. `{"ok": true}`
 ### `POST /sessions/{id}/clear` — send `/clear`. `{"ok": true}`
@@ -147,6 +214,9 @@ summed from `turn_end` events.
 ## Session state
 
 ### `GET /sessions/{id}/status`
+Autopilot sessions add `"autopilot": {rounds_done, max_rounds, elapsed_secs, max_hours, done_marker, done}`;
+when the deciding `stop` ended an autopilot run, `deciding_event.autopilot` carries `{done, reason, rounds, elapsed_secs}` (also on `/wait`).
+
 ```json
 {"session_id": "...", "status": "idle", "cursor": 12, "boundary_cursor": 10,
  "deciding_event": {"kind": "stop", "seq": 10, "ts": "..."}, "ended_at": null}
@@ -165,7 +235,8 @@ awaiting_input, or ended), then return the status shape above. On timeout
 `boundary_cursor`); `since=0` means any past boundary satisfies immediately.
 
 ### `GET /sessions/{id}/pane`
-`{"session_id", "zellij_session", "shows_prompt", "content"}` — the raw pane,
+`{"session_id", "zellij_session", "shows_prompt", "state", "content"}` — the raw pane
+(`state`: `prompt` | `busy` | `modal` | `exited`),
 ground truth when the event stream looks wrong. 404 for ended sessions.
 
 ### `GET /sessions/{id}/capabilities`
@@ -349,7 +420,14 @@ permission decision; blocks until the orchestrator answers.
 ## Event kind reference
 
 Every event is `{seq, ts, kind, ...payload}`.
-Lifecycle: `cc_started`, `cc_exited`, `cc_recovered`, `cc_lost`.
+Lifecycle: `cc_started`, `cc_exited`, `cc_recovered`, `cc_lost`, `send_failed`
+(a `POST /messages` or `/clear` that CC never received; payload `reason`,
+`pane`, `text` = the undelivered message).
+Autopilot: `autopilot_round` (a mid-run turn boundary; not a status boundary —
+the session stays working; payload has the stop fields plus `autopilot.round`
+and `next_prompt`), `autopilot_done` (`reason`: done_marker | max_rounds |
+max_hours; `rounds`, `elapsed_secs`), `autopilot_error` (the next prompt could
+not be typed; a `stop` follows).
 Hooks: `user_prompt`, `stop` (the turn boundary), `subagent_stop`,
 `tool_result`, `notification`, `idle_notification` (CC's post-turn "waiting for
 input"; not status-relevant), `permission_prompt` (CC's native permission

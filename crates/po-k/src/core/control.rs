@@ -20,6 +20,10 @@ pub async fn status(state: &AppState, sid: &str) -> CoreResult<CoreResponse> {
         .ok_or_else(|| CoreError::not_found(sid))?;
     let (st, deciding_seq) = current_status(&state.db, sid, session.ended_at.as_deref()).await?;
     let deciding = deciding_event(&state.db, sid, deciding_seq).await;
+    let autopilot = match state.sessions.get(sid).await.and_then(|r| r.autopilot) {
+        Some(cfg) => crate::autopilot::progress(state, sid, &cfg, &session.started_at).await,
+        None => Value::Null,
+    };
     Ok(CoreResponse::ok(json!({
         "session_id": sid,
         "status": st.as_str(),
@@ -27,6 +31,7 @@ pub async fn status(state: &AppState, sid: &str) -> CoreResult<CoreResponse> {
         "boundary_cursor": deciding_seq.unwrap_or(0),
         "deciding_event": deciding,
         "ended_at": session.ended_at,
+        "autopilot": autopilot,
     })))
 }
 
@@ -120,6 +125,7 @@ pub async fn pane(state: &AppState, sid: &str) -> CoreResult<CoreResponse> {
         "session_id": sid,
         "zellij_session": running.zellij_session,
         "shows_prompt": zellij::shows_cc_prompt(&content),
+        "state": zellij::classify_pane(&content).as_str(),
         "content": content,
     })))
 }
@@ -146,6 +152,11 @@ async fn deciding_event(db: &Db, sid: &str, seq: Option<i64>) -> Value {
                 let mut ev = json!({ "kind": r.kind, "seq": r.seq, "ts": r.ts });
                 if matches!(r.kind.as_str(), "user_question" | "permission_request" | "permission_prompt") {
                     ev["payload"] = r.payload.clone();
+                }
+                // Why an autopilot run ended (reason, rounds, elapsed) — so a
+                // wake-up needs no extra events read.
+                if let Some(a) = r.payload.get("autopilot") {
+                    ev["autopilot"] = a.clone();
                 }
                 ev
             })

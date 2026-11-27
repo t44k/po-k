@@ -215,7 +215,8 @@ impl McpTools for AgentTools {
             tool("hosts", "List connected boxes with their last contact and active watch counts.", obj(json!({}), &[])),
             tool("host", "One connected box with a live probe (version, sessions).", obj(json!({ "host": host_prop() }), &["host"])),
             tool("disconnect", "Forget a box and stop its watches.", obj(json!({ "host": host_prop() }), &["host"])),
-            tool("create", "Start a Claude Code session on a box: directory, model, plugins, extra MCP servers, agent, system prompt. Returns the session (and a watch when `wake`). One live session per name; 409 tells you the existing session_id.", self.create_schema()),
+            tool("create", "Start a Claude Code session on a box: directory, model, plugins, extra MCP servers, agent, system prompt. `profile` applies a named preset (see `profiles`; `research` = fable at max effort + research method + autopilot). `autopilot` makes po-k type the next round after every turn until the done marker / round / time budget — you are woken once, at the end. Returns the session (and a watch when `wake`). One live session per name; 409 tells you the existing session_id.", self.create_schema()),
+            tool("profiles", "List session profiles: named create presets. Built-in `research` runs fable at max effort with the one-variable-at-a-time research method and autopilot (24 rounds / 8 h); pass it as `profile` to `create` together with a task text via `prompt`. Explicit create fields override the preset.", obj(json!({}), &[])),
             tool("sessions", "List running sessions on a box.", obj(json!({ "host": host_prop() }), &["host"])),
             tool("prompt", "Type a prompt into a session. Returns `cursor`: the boundary cursor to pass to `wait`.", obj(json!({ "host": host_prop(), "session_id": sid_prop(), "text": { "type": "string" } }), &["host", "session_id", "text"])),
             tool("status", "Derived status (working | awaiting_input | idle | ended) plus cursor and boundary_cursor.", obj(json!({ "host": host_prop(), "session_id": sid_prop() }), &["host", "session_id"])),
@@ -292,6 +293,7 @@ impl McpTools for AgentTools {
                 self.post(&format!("/hosts/{host}/sessions"), body, 90).await
             }
             "sessions" => self.get(&format!("/hosts/{}/sessions", s(&args, "host")?), 30).await,
+            "profiles" => self.get("/profiles", 30).await,
             "prompt" => {
                 let (h, sid) = (s(&args, "host")?, s(&args, "session_id")?);
                 self.post(&sp(&h, &sid, "/messages"), json!({ "text": s(&args, "text")? }), 180).await
@@ -491,10 +493,11 @@ mod tests {
         assert_eq!(schema["required"], json!(["host", "cwd"]));
         let all = t.tools();
         let names: Vec<&str> = all.iter().map(|x| x["name"].as_str().unwrap()).collect();
-        for n in ["create", "wait", "docs", "ack", "notifications", "keys"] {
+        for n in ["create", "wait", "docs", "ack", "notifications", "keys", "profiles"] {
             assert!(names.contains(&n), "missing tool {n}");
         }
-        assert_eq!(names.len(), 25);
+        assert!(props.contains_key("profile") && props.contains_key("autopilot"), "preset fields reach the create tool");
+        assert_eq!(names.len(), 26);
     }
 
     #[tokio::test]

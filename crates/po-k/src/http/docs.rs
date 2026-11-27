@@ -59,6 +59,7 @@ pub fn build(state: &AppState) -> Value {
             "remote_port": defaults::remote_port(),
             "host_suffix": defaults::host_suffix(),
         },
+        "profiles": crate::presets::list(),
         "routes": routes,
         "schemas": {
             "create_session": crate::core::sessions::CreateRequest::json_schema(),
@@ -77,6 +78,8 @@ pub fn build(state: &AppState) -> Value {
             "hooks": ["user_prompt", "stop", "subagent_stop", "tool_result", "notification", "idle_notification", "permission_prompt", "session_end"],
             "transcript": ["user_prompt", "assistant_message", "tool_use", "tool_result", "user_question", "turn_end", "raw_<type>"],
             "permissions": ["permission_request", "permission_decision"],
+            "autopilot": ["autopilot_round", "autopilot_done", "autopilot_error"],
+            "delivery": ["send_failed"],
         },
         "cursor_rules": [
             "tail cursor = `cursor` on /status and /wait, `next_cursor` on /events: the highest seq stored; use it to page forward",

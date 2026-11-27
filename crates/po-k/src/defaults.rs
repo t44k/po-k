@@ -8,6 +8,8 @@ use std::time::Duration;
 
 /// `--model` when the create request has none.
 pub const MODEL: &str = "fable";
+/// `--effort` values CC accepts.
+pub const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 /// `--effort` when the create request has none.
 pub const EFFORT: &str = "xhigh";
 /// `--permission-mode` when the create request has none.

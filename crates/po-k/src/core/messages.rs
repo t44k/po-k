@@ -24,11 +24,37 @@ async fn require_session(
         .ok_or_else(|| CoreError::not_found(sid))
 }
 
+/// Wait for CC's prompt; on failure record a `send_failed` event carrying the
+/// undelivered `text`, the reason and the pane, so the attempt is queryable
+/// later even though CC never saw it. A dead CC (`cc_exited`) is torn down
+/// like `DELETE /sessions/{id}` so the session reads as ended. The caller
+/// gets 503 with `reason`, `pane` and `session_ended`.
+async fn ensure_prompt(state: &AppState, sid: &str, zs: &str, text: &str) -> CoreResult<()> {
+    let Err(e) = zellij::wait_for_cc_prompt(zs, READY_TIMEOUT).await else {
+        return Ok(());
+    };
+    let ended = e.reason == "cc_exited";
+    let _ = super::events::record(
+        state,
+        sid,
+        "send_failed",
+        &json!({ "reason": e.reason, "message": e.message, "pane": e.pane, "text": text }),
+    )
+    .await;
+    if ended {
+        if let Err(k) = crate::session::kill(state, sid).await {
+            tracing::warn!(sid, error = %k, "could not finalize exited session");
+        }
+    }
+    Err(CoreError::NotReady {
+        message: e.message,
+        body: json!({ "reason": e.reason, "pane": e.pane, "session_ended": ended }),
+    })
+}
+
 pub async fn send(state: &AppState, sid: &str, text: &str) -> CoreResult<CoreResponse> {
     let zs = require_session(state, sid).await?.zellij_session;
-    zellij::wait_for_cc_prompt(&zs, READY_TIMEOUT)
-        .await
-        .map_err(internal)?;
+    ensure_prompt(state, sid, &zs, text).await?;
     // Capture the cursor BEFORE writing so the orchestrator can `wait?since=`
     // race-free.
     let cursor = crate::events_store::current_cursor(&state.db, sid)
@@ -49,9 +75,7 @@ pub async fn interrupt(state: &AppState, sid: &str) -> CoreResult<CoreResponse> 
 
 pub async fn clear(state: &AppState, sid: &str) -> CoreResult<CoreResponse> {
     let zs = require_session(state, sid).await?.zellij_session;
-    zellij::wait_for_cc_prompt(&zs, READY_TIMEOUT)
-        .await
-        .map_err(internal)?;
+    ensure_prompt(state, sid, &zs, "/clear").await?;
     zellij::submit_text(&zs, "/clear").await.map_err(internal)?;
     Ok(CoreResponse::ok(json!({ "ok": true })))
 }

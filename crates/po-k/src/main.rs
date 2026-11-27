@@ -14,6 +14,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 mod auth;
+mod autopilot;
 mod cc_trust;
 mod cmd;
 mod config;
@@ -26,6 +27,7 @@ mod hub;
 mod jsonl_tail;
 mod mcp_stdio;
 mod permissions;
+mod presets;
 mod profile;
 mod recovery;
 mod session;
