@@ -61,7 +61,7 @@ pub fn router(state: AppState) -> Router {
 
 /// Dashboard files, else a 404 that helps.
 async fn fallback(method: Method, uri: Uri, headers: HeaderMap) -> Response {
-    if method == Method::GET {
+    if matches!(method, Method::GET | Method::HEAD) {
         if let Some(r) = ui::asset(&uri, &headers).await {
             return r;
         }

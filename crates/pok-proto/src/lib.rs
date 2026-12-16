@@ -19,7 +19,7 @@ pub mod kinds;
 mod status;
 
 pub use create::{slugify, AutopilotConfig, CreateRequest, McpServer, DEFAULT_CONTINUE_PROMPT};
-pub use create::{EFFORTS, PERMISSION_MODES};
+pub use create::{DEFAULT_EFFORT, DEFAULT_MODEL, DEFAULT_PERMISSION_MODE, EFFORTS, PERMISSION_MODES};
 pub use status::{Status, StatusFold};
 
 /// Bumped whenever a frame changes incompatibly. A client with another number

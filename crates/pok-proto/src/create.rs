@@ -6,6 +6,11 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "schema")]
 use schemars::JsonSchema;
 
+/// What a create request gets when it leaves these fields out.
+pub const DEFAULT_MODEL: &str = "fable";
+pub const DEFAULT_EFFORT: &str = "xhigh";
+pub const DEFAULT_PERMISSION_MODE: &str = "bypassPermissions";
+
 /// `--effort` values Claude Code accepts.
 pub const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 /// `--permission-mode` values Claude Code accepts.

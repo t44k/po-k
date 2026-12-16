@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/po-k", "crates/pok-proto", "crates/pok-tests"]
+members = ["crates/po-k", "crates/pok-proto", "crates/pok-tests", "crates/pok-web"]
+# The dashboard is built by Trunk (`mise run build`), not by plain cargo.
+default-members = ["crates/po-k", "crates/pok-proto", "crates/pok-tests"]
 
 [workspace.package]
 edition = "2021"
@@ -46,3 +48,10 @@ tempfile = "3"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# The dashboard: small matters more than fast.
+[profile.web]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+panic = "abort"

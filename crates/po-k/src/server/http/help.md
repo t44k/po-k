@@ -359,7 +359,7 @@ Every event is `{seq, ts, kind, ...payload}`.
 | `user_prompt` | Claude picked the prompt up |
 | `turn_start` | Claude started a turn by itself, because a background task finished (`reason`) |
 | `assistant_message`, `thinking` | what Claude wrote |
-| `tool_use`, `tool_result` | a tool call and its result; `parent` is set inside a subagent |
+| `tool_use`, `tool_result` | a tool call and its result; `parent_tool_use_id` is set inside a subagent |
 | `permission_request`, `user_question` | Claude waits for an answer |
 | `permission_decision` | `behavior`: `allow`, `deny`, `cancelled` |
 | `permission_denied` | Claude Code itself refused a tool |

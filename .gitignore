@@ -14,3 +14,6 @@
 .idea/
 .vscode/
 *.swp
+
+# Built dashboard
+/crates/pok-web/dist/

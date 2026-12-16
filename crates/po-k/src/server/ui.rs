@@ -24,7 +24,6 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
@@ -164,10 +163,9 @@ pub async fn asset(uri: &Uri, headers: &HeaderMap) -> Option<Response> {
 }
 
 fn index() -> Response {
-    static CSP: OnceLock<String> = OnceLock::new();
     let html = Dist::get("index.html").map(|f| String::from_utf8_lossy(&f.data).into_owned());
     let html = html.unwrap_or_else(|| NOT_BUILT.to_string());
-    let csp = CSP.get_or_init(|| csp(&html)).clone();
+    let csp = csp(&html);
     Response::builder()
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-cache")
@@ -369,6 +367,16 @@ mod tests {
         assert!(!same_origin(&h(&[("origin", "https://evil.example"), ("host", "box:13658")])));
         assert!(!same_origin(&h(&[("origin", "null"), ("host", "box:13658")])));
         assert!(!same_origin(&h(&[("host", "box:13658")])));
+    }
+
+    #[tokio::test]
+    async fn the_page_is_there_and_unknown_files_are_not() {
+        let h = HeaderMap::new();
+        let page = asset(&Uri::from_static("/"), &h).await.unwrap();
+        assert!(page.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap().starts_with("default-src 'none'"));
+        for path in ["/nope.js", "/../Cargo.toml", "/%2e%2e/Cargo.toml", "/../src/main.rs"] {
+            assert!(asset(&Uri::try_from(path).unwrap(), &h).await.is_none(), "{path}");
+        }
     }
 
     #[test]

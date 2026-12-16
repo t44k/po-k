@@ -1,0 +1,21 @@
+[package]
+name = "pok-web"
+description = "The po-k dashboard: Leptos, compiled to WebAssembly, embedded in the po-k binary."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+console_error_panic_hook = "0.1"
+futures = { workspace = true }
+gloo-net = { version = "0.6", default-features = false, features = ["http", "json", "websocket"] }
+gloo-timers = { version = "0.3", features = ["futures"] }
+js-sys = "0.3"
+leptos = { version = "0.8", features = ["csr"] }
+pok-proto = { workspace = true }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+serde_json = { workspace = true }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Clipboard", "Document", "Element", "CssStyleDeclaration", "Event", "EventTarget", "HtmlDivElement", "HtmlElement", "HtmlSelectElement", "HtmlTextAreaElement", "KeyboardEvent", "Location", "MediaQueryList", "Navigator", "ResizeObserver", "VisibilityState", "Window"] }

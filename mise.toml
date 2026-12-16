@@ -1,0 +1,32 @@
+# https://mise.jdx.dev — `mise run <task>`
+
+[tools]
+# Builds the dashboard. (The registry's plain "trunk" is another program.)
+"ubi:trunk-rs/trunk" = "0.22.2"
+
+[tasks.setup]
+description = "Install what the dashboard build needs"
+run = ["mise install", "rustup target add wasm32-unknown-unknown"]
+
+[tasks.web]
+description = "Build the dashboard into crates/pok-web/dist"
+dir = "crates/pok-web"
+run = "trunk build --release"
+
+[tasks.build]
+description = "Build po-k with the dashboard inside: target/release/po-k"
+depends = ["web"]
+run = "cargo build --release -p po-k"
+
+[tasks.test]
+description = "All tests and lints"
+run = [
+  "cargo test --workspace --all-features",
+  "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+  "cargo clippy -p pok-web --target wasm32-unknown-unknown -- -D warnings",
+]
+
+[tasks.web-dev]
+description = "Rebuild the dashboard on every change; a debug `po-k serve` picks it up on reload"
+dir = "crates/pok-web"
+run = "trunk watch"

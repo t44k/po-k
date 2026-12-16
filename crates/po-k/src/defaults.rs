@@ -4,12 +4,8 @@
 
 use std::time::Duration;
 
-/// `--model` when the create request has none.
-pub const MODEL: &str = "fable";
-/// `--effort` when the create request has none.
-pub const EFFORT: &str = "xhigh";
-/// `--permission-mode` when the create request has none.
-pub const PERMISSION_MODE: &str = "bypassPermissions";
+/// `--model`, `--effort` and `--permission-mode` when the create request has none.
+pub use pok_proto::{DEFAULT_EFFORT as EFFORT, DEFAULT_MODEL as MODEL, DEFAULT_PERMISSION_MODE as PERMISSION_MODE};
 
 /// Default `server.bind`.
 pub const BIND: &str = "0.0.0.0:13658";
