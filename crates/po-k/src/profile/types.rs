@@ -1,17 +1,13 @@
 //! Profile schema (v1 Xpo-k profiles). Kept so `po-k export-profile` can turn
-//! the old SQLite profiles into CC plugin directories, and because
-//! [`McpServer`] doubles as the `mcp_servers` entry shape on `POST /sessions`.
+//! the old SQLite profiles into Claude Code plugin directories.
 
 use indexmap::IndexMap;
-use schemars::JsonSchema;
+use pok_proto::McpServer;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 fn default_true() -> bool {
     true
-}
-fn default_stdio() -> String {
-    "stdio".to_string()
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -93,29 +89,6 @@ pub struct Skill {
     pub content: Option<String>,
 }
 
-/// One MCP server for Claude Code, in the shape of a `.mcp.json` entry.
-/// Either a stdio server (`command` + `args` + `env`) or a remote one (`url`
-/// + `headers`, with `type` = `http` or `sse`).
-#[derive(Debug, Clone, Deserialize, Serialize, Default, JsonSchema)]
-pub struct McpServer {
-    /// Executable for a stdio server (e.g. `npx`, `node`, `/usr/bin/foo`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub args: Vec<String>,
-    /// Environment for a stdio server. `${VAR}` values are expanded by CC.
-    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
-    pub env: IndexMap<String, String>,
-    /// URL of a remote (`http` / `sse`) server.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    /// Extra headers for a remote server (e.g. `Authorization`).
-    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
-    pub headers: IndexMap<String, String>,
-    /// `stdio` (default), `http` or `sse`.
-    #[serde(default = "default_stdio", rename = "type")]
-    pub kind: String,
-}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct HookGroup {

@@ -1,6 +1,6 @@
-//! `po-k init` — write the two-key `po-k.yaml` and a bearer token file
-//! (mode 0600). Idempotent: existing files are left alone unless `--force`.
-//! `--token <hex>` installs a fleet-wide key instead of generating one.
+//! `po-k init` — write `po-k.yaml` and a bearer token file (mode 0600).
+//! Idempotent: existing files are left alone unless `--force`. `--token`
+//! installs the fleet's token instead of generating one.
 
 use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
@@ -50,6 +50,7 @@ pub async fn run(args: Args) -> Result<()> {
     println!("po-k init complete.");
     println!("  config: {}", cfg_path.display());
     println!("  token:  {}", token_path.display());
-    println!("Next: `po-k serve`, then `curl http://127.0.0.1:{}/docs`.", cfg.server.socket_addr().map(|a| a.port()).unwrap_or(13658));
+    println!("Next, on the server:    po-k serve");
+    println!("Then, on every box:     po-k --server ws://<server>:{}   (same token)", crate::defaults::PORT);
     Ok(())
 }

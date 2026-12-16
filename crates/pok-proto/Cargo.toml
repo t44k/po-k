@@ -1,0 +1,19 @@
+[package]
+name = "pok-proto"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Wire types shared by the po-k server, its clients and the web dashboard."
+
+[features]
+# JSON Schemas for `GET /docs`; off in the WASM dashboard.
+schema = ["dep:schemars"]
+
+[dependencies]
+indexmap = { workspace = true }
+schemars = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

@@ -1,11 +1,4 @@
-//! `po-k.yaml` — two optional keys:
-//!
-//! ```yaml
-//! auth:
-//!   bearer_token_file: ~/.config/po-k/auth.token
-//! server:
-//!   bind: 0.0.0.0:13658
-//! ```
+//! `po-k.yaml`, see `config_skeleton.yaml` for the keys.
 //!
 //! A missing or empty file means defaults. Unknown keys are tolerated so an
 //! old v1 file (`xpok:`, `cc:`, `projects:` …) still loads. Everything about a
@@ -14,7 +7,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -27,6 +20,22 @@ pub const DEFAULT_CONFIG_PATH: &str = "~/.config/po-k/po-k.yaml";
 pub struct Config {
     pub auth: Auth,
     pub server: Server,
+    pub client: Client,
+}
+
+/// Settings of the client role.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Client {
+    pub server_url: String,
+    pub name: String,
+    pub claude: String,
+}
+
+impl Default for Client {
+    fn default() -> Self {
+        Self { server_url: String::new(), name: String::new(), claude: "claude".into() }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,8 +55,8 @@ impl Default for Auth {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Server {
-    /// Address the HTTP API listens on. `0.0.0.0` inside a dev box: the box
-    /// network is private and every mutating route is bearer-protected.
+    /// Address the server listens on. Everything but health, help and docs
+    /// needs the token, but outside a private network put TLS in front.
     pub bind: String,
 }
 
@@ -63,30 +72,6 @@ impl Server {
     pub fn socket_addr(&self) -> Result<SocketAddr> {
         SocketAddr::from_str(&self.bind).with_context(|| format!("parsing server.bind {:?}", self.bind))
     }
-
-    /// The URL CC's hook curls and the `cc-mcp` shim call back on. Always the
-    /// loopback form of the bind so it works regardless of which interface we
-    /// listen on. Baked into each session's hooks.json / mcp.json at spawn.
-    pub fn callback_base_url(&self) -> String {
-        callback_base_url_for(&self.bind)
-    }
-}
-
-pub fn callback_base_url_for(bind: &str) -> String {
-    match SocketAddr::from_str(bind) {
-        Ok(addr) => {
-            let host = match addr.ip() {
-                ip if ip.is_unspecified() => match ip {
-                    IpAddr::V4(_) => "127.0.0.1".to_string(),
-                    IpAddr::V6(_) => "[::1]".to_string(),
-                },
-                IpAddr::V4(v4) => v4.to_string(),
-                IpAddr::V6(v6) => format!("[{v6}]"),
-            };
-            format!("http://{host}:{}", addr.port())
-        }
-        Err(_) => format!("http://{bind}"),
-    }
 }
 
 /// Load a config file. Missing or blank → defaults.
@@ -101,8 +86,19 @@ pub fn load_from(path: &Path) -> Result<Config> {
     serde_yaml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))
 }
 
-pub fn load_default() -> Result<Config> {
-    load_from(&default_config_path())
+/// The token for this process: `given` (written to the token file) or the
+/// file's. A server without either makes one up.
+pub fn token(cfg: &Config, given: Option<&str>, generate: bool) -> Result<crate::auth::Token> {
+    use crate::auth;
+    let path = expand_path(&cfg.auth.bearer_token_file);
+    if let Some(t) = given.map(str::trim).filter(|t| !t.is_empty()) {
+        auth::write_token_file(&path, t)?;
+        tracing::info!(path = %path.display(), "token file seeded from POK_TOKEN");
+    } else if !path.exists() && generate {
+        auth::write_token_file(&path, &auth::generate_hex_token())?;
+        tracing::warn!(path = %path.display(), "no token file, so I generated one; the clients and the dashboard login need it");
+    }
+    auth::Token::from_file(&path).with_context(|| format!("loading the token from {}", path.display()))
 }
 
 pub fn default_config_path() -> PathBuf {
@@ -135,6 +131,7 @@ mod tests {
         let cfg: Config = serde_yaml::from_str(skeleton_yaml()).unwrap();
         assert_eq!(cfg.server.bind, "0.0.0.0:13658");
         assert_eq!(cfg.auth.bearer_token_file, "~/.config/po-k/auth.token");
+        assert_eq!((cfg.client.server_url.as_str(), cfg.client.claude.as_str()), ("", "claude"));
     }
 
     #[test]
@@ -159,17 +156,9 @@ mod tests {
     }
 
     #[test]
-    fn callback_base_url_maps_unspecified_to_loopback() {
-        assert_eq!(callback_base_url_for("0.0.0.0:13658"), "http://127.0.0.1:13658");
-        assert_eq!(callback_base_url_for("10.0.0.5:8000"), "http://10.0.0.5:8000");
-        assert_eq!(callback_base_url_for("[::]:13658"), "http://[::1]:13658");
-        assert_eq!(callback_base_url_for("127.0.0.1:7071"), "http://127.0.0.1:7071");
-    }
-
-    #[test]
     fn expand_tilde() {
-        std::env::set_var("HOME", "/home/x");
-        assert_eq!(expand_path("~/a/b"), PathBuf::from("/home/x/a/b"));
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert_eq!(expand_path("~/a/b"), home.join("a/b"));
         assert_eq!(expand_path("/abs"), PathBuf::from("/abs"));
     }
 }

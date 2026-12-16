@@ -1,12 +1,8 @@
 //! `po-k mcp` — the MCP server an agent (Hermes) runs over stdio.
 //!
-//! It talks only to the **local** `po-k serve` (`POK_URL`, default
-//! `http://127.0.0.1:13658`), which proxies to remote boxes and runs the
-//! watchers. Every session tool takes a `host` (a connected box, or `local`).
-//!
-//! Compatibility: CC processes started before v0.12 launch `po-k mcp
-//! --session-id … --base-url … --token-file …` as their permission shim; when
-//! `--session-id` is present this command delegates to `cc-mcp`.
+//! It talks to `po-k serve` (`POK_URL`, default `http://127.0.0.1:13658`),
+//! which knows every box and runs the watchers. Every session tool takes the
+//! `host` the session runs on.
 
 use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
@@ -14,12 +10,13 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::core::sessions::CreateRequest;
+use pok_proto::CreateRequest;
+
 use crate::mcp_stdio::{self, text_result, McpTools, ToolError};
 
 #[derive(Debug, ClapArgs)]
 pub struct Args {
-    /// Base URL of the local `po-k serve`.
+    /// Base URL of `po-k serve`.
     #[arg(long, env = "POK_URL", default_value = "http://127.0.0.1:13658")]
     pub url: String,
     /// Bearer token file (the fleet key).
@@ -41,11 +38,6 @@ pub struct Args {
     /// Default `meta` JSON object attached to connects/watches.
     #[arg(long, env = "POK_META")]
     pub meta: Option<String>,
-    /// Legacy permission-shim invocation (pre-0.12 sessions). Hidden.
-    #[arg(long, hide = true)]
-    pub session_id: Option<String>,
-    #[arg(long, hide = true)]
-    pub base_url: Option<String>,
 }
 
 pub struct AgentTools {
@@ -69,7 +61,7 @@ fn opt_s(v: &Value, key: &str) -> Option<String> {
 }
 
 fn host_prop() -> Value {
-    json!({ "type": "string", "description": "A connected box (as passed to `connect`), or `local` for the po-k next to you." })
+    json!({ "type": "string", "description": "Name of a box (see `hosts`)." })
 }
 
 fn sid_prop() -> Value {
@@ -94,7 +86,7 @@ fn tool(name: &str, description: &str, schema: Value) -> Value {
 }
 
 impl AgentTools {
-    /// One HTTP call to the local `po-k serve`. Every failure becomes a tool
+    /// One HTTP call to `po-k serve`. Every failure becomes a tool
     /// result with `isError: true` and a message that says what to do, so the
     /// model always sees why a call failed.
     async fn http(&self, method: reqwest::Method, path: &str, body: Option<Value>, timeout: Duration) -> Result<Value, ToolError> {
@@ -142,7 +134,7 @@ impl AgentTools {
     }
 
     fn create_schema(&self) -> Value {
-        let mut schema = CreateRequest::json_schema();
+        let mut schema = serde_json::to_value(schemars::schema_for!(CreateRequest)).unwrap_or_default();
         if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
             props.insert("host".into(), host_prop());
             props.insert("wake".into(), json!({ "type": "boolean", "description": "Start a watch so a webhook wakes you when the turn finishes / needs input / ends (default true when a webhook is configured). Each wake-up carries a notification_id you must `ack` after acting on it, or it is re-sent." }));
@@ -165,13 +157,13 @@ const WAIT_DEFAULT_SECS: u64 = 120;
 fn transport_error_message(e: &reqwest::Error, base: &str, method: &str, path: &str, timeout: Duration) -> String {
     if e.is_timeout() {
         format!(
-            "{method} {path} timed out after {}s waiting for the local po-k at {base}. The server may be blocked or overloaded; retry, or use `status` instead of a long `wait`.",
+            "{method} {path} timed out after {}s waiting for the po-k server at {base}. The server may be blocked or overloaded; retry, or use `status` instead of a long `wait`.",
             timeout.as_secs()
         )
     } else if e.is_connect() {
-        format!("cannot connect to the local po-k at {base} ({e}). Is `po-k serve` running on this box? Check POK_URL.")
+        format!("cannot connect to the po-k server at {base} ({e}). Is `po-k serve` running there? Check POK_URL.")
     } else {
-        format!("request {method} {path} to the local po-k at {base} failed: {e}")
+        format!("request {method} {path} to the po-k server at {base} failed: {e}")
     }
 }
 
@@ -185,16 +177,17 @@ fn http_error_message(status: u16, method: &str, path: &str, body: &Value) -> St
             .unwrap_or_else(|| serde_json::to_string(body).unwrap_or_default())
     });
     let hint = match status {
-        401 => " — the bearer token differs from the local po-k's auth.token (check POK_TOKEN_FILE)",
-        404 if path.starts_with("/hosts/") && detail.contains("not connected") => " — call `connect` for that host first",
+        401 => " — the bearer token differs from the server's auth.token (check POK_TOKEN_FILE)",
+        404 if detail.contains("Known hosts") => "",
         404 => " — check the session_id (use `sessions`) and the host",
         409 if detail.contains("version mismatch") => " — the two po-k builds differ; deploy the same build everywhere",
         409 => "",
-        502 => " — the remote box is unreachable from the hub; check `host` for its last error",
+        410 => " — start a new one with `create`",
+        502 => " — the po-k client on that box is not connected to the server; its sessions can be resumed once it is back",
         _ => "",
     };
     let mut extra = Vec::new();
-    for key in ["session_id", "watch_id", "host", "base_url", "local_version", "remote_version"] {
+    for key in ["session_id", "watch_id", "host", "server_version", "client_version"] {
         if let Some(v) = body.get(key).filter(|v| !v.is_null()) {
             extra.push(format!("{key}={}", v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())));
         }
@@ -211,26 +204,27 @@ impl McpTools for AgentTools {
     fn tools(&self) -> Vec<Value> {
         vec![
             tool("docs", "Read po-k's API description (routes, the create-session JSON Schema, defaults, cursor rules, webhook contract). Call once before your first `create`.", obj(json!({ "format": { "type": "string", "enum": ["json", "markdown"], "description": "default json" } }), &[])),
-            tool("connect", "Connect a dev box so its Claude Code sessions can be driven. Probes it and remembers it. The webhook and meta given here become the defaults for every watch on the box; pass the routing meta of the conversation that owns the box.", obj(json!({ "host": { "type": "string", "description": "Box name (e.g. `jamail-c1` → jamail-c1.zrz), `host:port`, `http://host:port`, or `local`." }, "webhook": webhook_prop(), "meta": meta_prop() }), &["host"])),
-            tool("hosts", "List connected boxes with their last contact and active watch counts.", obj(json!({}), &[])),
-            tool("host", "One connected box with a live probe (version, sessions).", obj(json!({ "host": host_prop() }), &["host"])),
-            tool("disconnect", "Forget a box and stop its watches.", obj(json!({ "host": host_prop() }), &["host"])),
-            tool("create", "Start a Claude Code session on a box: directory, model, plugins, extra MCP servers, agent, system prompt. `profile` applies a named preset (see `profiles`; `research` = fable at max effort + research method + autopilot). `autopilot` makes po-k type the next round after every turn until the done marker / round / time budget — you are woken once, at the end. Returns the session (and a watch when `wake`). One live session per name; 409 tells you the existing session_id.", self.create_schema()),
-            tool("profiles", "List session profiles: named create presets. Built-in `research` runs fable at max effort with the one-variable-at-a-time research method and autopilot (24 rounds / 8 h); pass it as `profile` to `create` together with a task text via `prompt`. Explicit create fields override the preset.", obj(json!({}), &[])),
-            tool("sessions", "List running sessions on a box.", obj(json!({ "host": host_prop() }), &["host"])),
-            tool("prompt", "Type a prompt into a session. Returns `cursor`: the boundary cursor to pass to `wait`.", obj(json!({ "host": host_prop(), "session_id": sid_prop(), "text": { "type": "string" } }), &["host", "session_id", "text"])),
+            tool("connect", "Check that a box is there and set the default webhook and routing meta for every watch on it. Boxes connect to the server by themselves (`po-k` running on them); see `hosts` for their names. Pass the routing meta of the conversation that owns the box.", obj(json!({ "host": host_prop(), "webhook": webhook_prop(), "meta": meta_prop() }), &["host"])),
+            tool("hosts", "List every box: connected or not, last contact, Claude Code version, login, models, profiles, active watches.", obj(json!({}), &[])),
+            tool("host", "One box with its live sessions.", obj(json!({ "host": host_prop() }), &["host"])),
+            tool("disconnect", "Stop a box's watches and forget its defaults. An offline box is forgotten entirely.", obj(json!({ "host": host_prop() }), &["host"])),
+            tool("create", "Start a Claude Code session on a box: directory, model, plugins, extra MCP servers, agent, system prompt. `profile` applies a named preset (see `profiles`; `research` = fable at max effort + research method + autopilot). `autopilot` makes po-k send the next round after every turn until the done marker / round / time budget — you are woken once, at the end. Returns the session (and a watch when `wake`). One live session per name; 409 tells you the existing session_id.", self.create_schema()),
+            tool("profiles", "List a box's session profiles: named create presets. Built-in `research` runs fable at max effort with the one-variable-at-a-time research method and autopilot (24 rounds / 8 h); pass it as `profile` to `create` together with a task text via `prompt`. Explicit create fields override the preset.", obj(json!({ "host": host_prop() }), &["host"])),
+            tool("sessions", "List live sessions, of one box or of all.", obj(json!({ "host": host_prop() }), &[])),
+            tool("prompt", "Send a prompt to a session (a stopped one resumes). While a user_question is open, the text answers it. Returns `cursor`: the boundary cursor to pass to `wait`.", obj(json!({ "host": host_prop(), "session_id": sid_prop(), "text": { "type": "string" } }), &["host", "session_id", "text"])),
             tool("status", "Derived status (working | awaiting_input | idle | ended) plus cursor and boundary_cursor.", obj(json!({ "host": host_prop(), "session_id": sid_prop() }), &["host", "session_id"])),
             tool("wait", "Block until the session reaches a turn boundary newer than `since` (default: its current boundary). Returns status; `timed_out: true` means call again. For short tasks only: a wake-up (`wake` on create / `watch`) is durable — if a wait is interrupted the completion is still delivered as a webhook and listed by `notifications`.", obj(json!({ "host": host_prop(), "session_id": sid_prop(), "since": { "type": "integer", "description": "boundary cursor from `prompt`/`status`/a webhook; default: current boundary" }, "timeout": { "type": "integer", "description": "seconds, max 600 (default 120)" } }), &["host", "session_id"])),
             tool("events", "Read session events. Default: the latest 10 (offset=-1). Use `transcript_only` for just prompts/replies/tool calls. Keep `size` small — a full transcript can be huge.", obj(json!({ "host": host_prop(), "session_id": sid_prop(), "offset": { "type": "integer", "description": "-1 = tail (default); or a cursor to page forward from" }, "size": { "type": "integer", "description": "default 10, max 1000" }, "wait": { "type": "integer", "description": "long-poll seconds when empty (default 2)" }, "follow": { "type": "boolean", "description": "with offset=-1: wait for NEW events only" }, "transcript_only": { "type": "boolean" } }), &["host", "session_id"])),
-            tool("pane", "Raw zellij pane content — ground truth when events look wrong.", obj(json!({ "host": host_prop(), "session_id": sid_prop() }), &["host", "session_id"])),
-            tool("interrupt", "Send ESC to interrupt the current turn.", obj(json!({ "host": host_prop(), "session_id": sid_prop() }), &["host", "session_id"])),
-            tool("keys", "Send raw keys to CC's pane. Answers a native TUI picker (`permission_prompt` event: see `deciding_event.payload.options`) — e.g. [\"1\", \"enter\"] to accept. Named keys: enter, esc, tab, up, down, left, right, backspace, space; `ctrl+c`; single characters; `literal:<text>`.", obj(json!({ "host": host_prop(), "session_id": sid_prop(), "keys": { "type": "array", "items": { "type": "string" }, "description": "1..20 key entries, sent in order" } }), &["host", "session_id", "keys"])),
-            tool("clear", "Send /clear to reset CC's context.", obj(json!({ "host": host_prop(), "session_id": sid_prop() }), &["host", "session_id"])),
+            tool("interrupt", "Interrupt the current turn. Ends an autopilot run.", obj(json!({ "host": host_prop(), "session_id": sid_prop() }), &["host", "session_id"])),
+            tool("clear", "Start over with an empty context. The session_id stays.", obj(json!({ "host": host_prop(), "session_id": sid_prop() }), &["host", "session_id"])),
             tool("upload", "Drop a file into the session's <cwd>/.po-k-inbox/. Pass content_base64, or file_path (read on this machine).", obj(json!({ "host": host_prop(), "session_id": sid_prop(), "filename": { "type": "string" }, "content_base64": { "type": "string" }, "file_path": { "type": "string" } }), &["host", "session_id", "filename"])),
             tool("cost", "Token and cost totals.", obj(json!({ "host": host_prop(), "session_id": sid_prop() }), &["host", "session_id"])),
-            tool("capabilities", "What the session loaded: plugins (agents, skills, MCP), settings, warnings.", obj(json!({ "host": host_prop(), "session_id": sid_prop() }), &["host", "session_id"])),
-            tool("permission", "Answer a permission_request (deciding_event.kind == permission_request, from status or a needs_input wake-up). For permission_prompt (CC's own dialog) use `keys` instead.", obj(json!({ "host": host_prop(), "session_id": sid_prop(), "request_id": { "type": "string" }, "behavior": { "type": "string", "enum": ["allow", "deny"] }, "message": { "type": "string" } }), &["host", "session_id", "request_id", "behavior"])),
-            tool("delete", "Stop a session and remove its zellij session.", obj(json!({ "host": host_prop(), "session_id": sid_prop() }), &["host", "session_id"])),
+            tool("capabilities", "What Claude Code loaded in the session: tools, MCP servers, plugins, agents, skills, settings.", obj(json!({ "host": host_prop(), "session_id": sid_prop() }), &["host", "session_id"])),
+            tool("permission", "Allow or deny a permission_request (deciding_event.kind == permission_request, from status or a needs_input wake-up). `remember` also applies the request's `suggestions`, so the same thing is not asked again.", obj(json!({ "host": host_prop(), "session_id": sid_prop(), "request_id": { "type": "string" }, "behavior": { "type": "string", "enum": ["allow", "deny"] }, "message": { "type": "string", "description": "why, shown to Claude when denying" }, "remember": { "type": "boolean" } }), &["host", "session_id", "request_id", "behavior"])),
+            tool("answer", "Answer a user_question (deciding_event.kind == user_question; the questions and their options are in its payload).", obj(json!({ "host": host_prop(), "session_id": sid_prop(), "request_id": { "type": "string" }, "answers": { "type": "object", "description": "{\"<question text>\": \"<option label or free text>\"}; an array of labels for a multi-select question" } }), &["host", "session_id", "request_id", "answers"])),
+            tool("set_model", "Switch the session's model from the next turn on.", obj(json!({ "host": host_prop(), "session_id": sid_prop(), "model": { "type": "string" } }), &["host", "session_id", "model"])),
+            tool("set_permission_mode", "Switch the session's permission mode.", obj(json!({ "host": host_prop(), "session_id": sid_prop(), "mode": { "type": "string", "enum": pok_proto::PERMISSION_MODES } }), &["host", "session_id", "mode"])),
+            tool("delete", "Stop Claude and end the session for good. Its transcript stays readable.", obj(json!({ "host": host_prop(), "session_id": sid_prop() }), &["host", "session_id"])),
             tool("watch", "Watch an existing session: a webhook wakes you on finished / needs_input / ended / connection_lost. Needs routing meta (or a host connected with it).", obj(json!({ "host": host_prop(), "session_id": sid_prop(), "webhook": webhook_prop(), "meta": meta_prop(), "ack_timeout_secs": { "type": "integer", "description": "Re-send an unacknowledged wake-up after this many seconds (default 900, 30..86400)." } }), &["host", "session_id"])),
             tool("unwatch", "Stop a watch and cancel its outstanding notifications.", obj(json!({ "watch_id": { "type": "string" } }), &["watch_id"])),
             tool("watches", "List watches (optionally by host / state).", obj(json!({ "host": { "type": "string" }, "state": { "type": "string", "enum": ["active", "done", "failed", "stopped"] } }), &[])),
@@ -292,8 +286,11 @@ impl McpTools for AgentTools {
                 }
                 self.post(&format!("/hosts/{host}/sessions"), body, 90).await
             }
-            "sessions" => self.get(&format!("/hosts/{}/sessions", s(&args, "host")?), 30).await,
-            "profiles" => self.get("/profiles", 30).await,
+            "sessions" => match opt_s(&args, "host") {
+                Some(h) => self.get(&format!("/hosts/{h}/sessions"), 30).await,
+                None => self.get("/sessions", 30).await,
+            },
+            "profiles" => self.get(&format!("/hosts/{}/profiles", s(&args, "host")?), 30).await,
             "prompt" => {
                 let (h, sid) = (s(&args, "host")?, s(&args, "session_id")?);
                 self.post(&sp(&h, &sid, "/messages"), json!({ "text": s(&args, "text")? }), 180).await
@@ -332,21 +329,13 @@ impl McpTools for AgentTools {
                 let q = format!("{path}?offset={offset}&size={size}&wait={wait}&follow={}", if follow { 1 } else { 0 });
                 self.get(&sp(&h, &sid, &q), wait + 30).await
             }
-            "pane" | "cost" | "capabilities" => {
+            "cost" | "capabilities" => {
                 let (h, sid) = (s(&args, "host")?, s(&args, "session_id")?);
                 self.get(&sp(&h, &sid, &format!("/{name}")), 30).await
             }
             "interrupt" | "clear" => {
                 let (h, sid) = (s(&args, "host")?, s(&args, "session_id")?);
                 self.post(&sp(&h, &sid, &format!("/{name}")), json!({}), 130).await
-            }
-            "keys" => {
-                let (h, sid) = (s(&args, "host")?, s(&args, "session_id")?);
-                let keys = args.get("keys").and_then(Value::as_array).ok_or_else(|| ToolError::InvalidParams("keys must be an array of strings".into()))?;
-                if keys.is_empty() || !keys.iter().all(Value::is_string) {
-                    return Err(ToolError::InvalidParams("keys must be a non-empty array of strings".into()));
-                }
-                self.post(&sp(&h, &sid, "/keys"), json!({ "keys": keys }), 30).await
             }
             "ack" => {
                 let id = s(&args, "notification_id")?;
@@ -389,7 +378,23 @@ impl McpTools for AgentTools {
                 if let Some(m) = opt_s(&args, "message") {
                     body["message"] = json!(m);
                 }
+                if let Some(r) = args.get("remember").filter(|r| r.is_boolean()) {
+                    body["remember"] = r.clone();
+                }
                 self.post(&sp(&h, &sid, &format!("/permission_requests/{rid}")), body, 30).await
+            }
+            "answer" => {
+                let (h, sid) = (s(&args, "host")?, s(&args, "session_id")?);
+                let rid = s(&args, "request_id")?;
+                let answers = args.get("answers").filter(|a| a.is_object()).ok_or_else(|| ToolError::InvalidParams("answers must be an object".into()))?;
+                self.post(&sp(&h, &sid, &format!("/permission_requests/{rid}")), json!({ "behavior": "allow", "answers": answers }), 30).await
+            }
+            "set_model" | "set_permission_mode" => {
+                let (h, sid) = (s(&args, "host")?, s(&args, "session_id")?);
+                let (path, key) = if name == "set_model" { ("/model", "model") } else { ("/permission_mode", "mode") };
+                let mut body = json!({});
+                body[key] = json!(s(&args, key)?);
+                self.post(&sp(&h, &sid, path), body, 40).await
             }
             "delete" => {
                 let (h, sid) = (s(&args, "host")?, s(&args, "session_id")?);
@@ -435,15 +440,6 @@ fn resolve_token(token: Option<String>, token_file: Option<PathBuf>) -> Result<S
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    if let Some(sid) = args.session_id {
-        // Legacy permission-shim invocation from a pre-0.12 mcp.json.
-        return super::cc_mcp::run(super::cc_mcp::Args {
-            session_id: sid,
-            base_url: args.base_url.context("--base-url is required with --session-id")?,
-            token_file: args.token_file.context("--token-file is required with --session-id")?,
-        })
-        .await;
-    }
     let token = resolve_token(args.token, args.token_file)?;
     let default_webhook = args.webhook_url.filter(|u| !u.is_empty()).map(|url| match &args.webhook_secret_file {
         Some(f) => json!({ "url": url, "secret_file": f.to_string_lossy() }),
@@ -493,15 +489,16 @@ mod tests {
         assert_eq!(schema["required"], json!(["host", "cwd"]));
         let all = t.tools();
         let names: Vec<&str> = all.iter().map(|x| x["name"].as_str().unwrap()).collect();
-        for n in ["create", "wait", "docs", "ack", "notifications", "keys", "profiles"] {
+        for n in ["create", "wait", "docs", "ack", "notifications", "answer", "set_model", "profiles"] {
             assert!(names.contains(&n), "missing tool {n}");
         }
         assert!(props.contains_key("profile") && props.contains_key("autopilot"), "preset fields reach the create tool");
-        assert_eq!(names.len(), 26);
+        assert!(!names.contains(&"pane") && !names.contains(&"keys"), "there is no terminal any more");
+        assert_eq!(names.len(), 27);
     }
 
     #[tokio::test]
-    async fn unreachable_local_serve_is_a_tool_error_not_a_crash() {
+    async fn unreachable_server_is_a_tool_error_not_a_crash() {
         let out = tools().call("hosts", json!({})).await.unwrap();
         assert_eq!(out["isError"], true);
         let text = out["content"][0]["text"].as_str().unwrap();
@@ -513,15 +510,14 @@ mod tests {
 
     #[test]
     fn http_error_messages_lead_with_the_server_error_and_a_hint() {
-        let m = http_error_message(404, "GET", "/hosts/box/sessions", &json!({ "error": "host \"box\" is not connected — POST /hosts first" }));
-        assert!(m.starts_with("GET /hosts/box/sessions failed with HTTP 404: host"), "{m}");
-        assert!(m.contains("call `connect`"), "{m}");
-        let m = http_error_message(409, "POST", "/hosts", &json!({ "error": "version mismatch: this po-k is 0.12.0, host x runs 0.11.0", "local_version": "0.12.0", "remote_version": "0.11.0" }));
-        assert!(m.contains("deploy the same build") && m.contains("remote_version=0.11.0"), "{m}");
+        let m = http_error_message(404, "GET", "/hosts/box/sessions", &json!({ "error": "host \"box\" is unknown; start `po-k` on it first. Known hosts: [\"a\"]" }));
+        assert!(m.starts_with("GET /hosts/box/sessions failed with HTTP 404: host") && !m.contains("check the session_id"), "{m}");
+        let m = http_error_message(409, "POST", "/hosts", &json!({ "error": "version mismatch: this po-k is 0.12.0, x runs 0.11.0", "server_version": "0.12.0", "client_version": "0.11.0" }));
+        assert!(m.contains("deploy the same build") && m.contains("client_version=0.11.0"), "{m}");
         let m = http_error_message(409, "POST", "/hosts/b/sessions", &json!({ "error": "a session named \"api\" is already running", "session_id": "s-1" }));
         assert!(m.contains("session_id=s-1") && !m.contains("deploy"), "{m}");
-        let m = http_error_message(502, "GET", "/hosts/b/sessions", &json!({ "error": "cannot reach host b (http://b:13658): connection refused", "host": "b", "base_url": "http://b:13658" }));
-        assert!(m.contains("unreachable from the hub") && m.contains("base_url=http://b:13658"), "{m}");
+        let m = http_error_message(502, "GET", "/hosts/b/sessions", &json!({ "error": "host \"b\" is not connected (last seen t)" }));
+        assert!(m.contains("not connected to the server"), "{m}");
         let m = http_error_message(500, "GET", "/x", &json!({ "raw": "<html>boom</html>" }));
         assert!(m.contains("<html>boom</html>"), "{m}");
     }

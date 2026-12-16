@@ -1,13 +1,25 @@
-# po-k config — both keys are optional (a missing file means these defaults).
+# po-k config. Every key is optional; a missing file means these defaults.
 #
-# Sessions carry their own settings (cwd, model, plugins, MCP servers, …) in the
-# create request; see `GET /docs` on a running po-k.
+# Sessions carry their own settings (cwd, model, plugins, MCP servers, …) in
+# the create request; see `GET /docs` on a running server.
 #
 # Overrides: POK_TOKEN_FILE / --token-file, POK_TOKEN (seeds the token file),
-#            POK_BIND / --bind, POK_CONFIG (path of this file).
+#            POK_CONFIG (path of this file).
 
 auth:
+  # One token for the whole fleet: server, clients, agents, dashboard login.
   bearer_token_file: ~/.config/po-k/auth.token
 
+# Only for `po-k serve`. Override: POK_BIND / --bind.
 server:
   bind: 0.0.0.0:13658
+
+# Only for the client (`po-k`). Overrides: POK_SERVER / --server,
+# POK_NAME / --name, POK_CLAUDE / --claude.
+client:
+  # Where `po-k serve` runs, e.g. ws://myserver:13658 or wss://pok.example.com
+  server_url: ""
+  # Name of this box in the fleet; default: the host name.
+  name: ""
+  # The Claude Code executable.
+  claude: claude

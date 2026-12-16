@@ -1,12 +1,10 @@
 //! Version handshake between po-k processes.
 //!
-//! Every po-k → po-k HTTP request (hub → remote box, `po-k mcp` → local
-//! serve) carries `x-pok-version: <this build>`. The receiving server rejects a
-//! different version with `409 {"error": "version mismatch …"}` before doing
-//! anything else, and answers every response with its own version header. The
-//! hub additionally compares the remote `/health` version when connecting a
-//! host. Mixed builds therefore fail loudly at connection time instead of
-//! misbehaving later.
+//! Every request from a po-k (client, `po-k mcp`) carries `x-pok-version:
+//! <this build>`. The server rejects a different version with `409 {"error":
+//! "version mismatch …"}` before doing anything else, and answers every
+//! response with its own version header. Mixed builds therefore fail loudly at
+//! connection time instead of misbehaving later.
 
 use axum::body::Body;
 use axum::http::{HeaderValue, Request, StatusCode};
@@ -18,7 +16,7 @@ use serde_json::json;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const HEADER: &str = "x-pok-version";
 
-/// `Err(message)` when `remote` (from a header or `/health`) differs from us.
+/// `Err(message)` when `remote` (from a header) differs from us.
 pub fn check(remote: &str, remote_label: &str) -> Result<(), String> {
     let remote = remote.trim();
     if remote == VERSION {
@@ -54,11 +52,6 @@ pub fn tag(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     req.header(HEADER, VERSION)
 }
 
-/// Is this error body a version-mismatch rejection from another po-k?
-pub fn is_mismatch_body(status: u16, body: &str) -> bool {
-    status == 409 && body.contains("version mismatch")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,7 +63,5 @@ mod tests {
         let e = check("0.11.0", "host box.zrz").unwrap_err();
         assert!(e.contains(VERSION) && e.contains("0.11.0") && e.contains("box.zrz"), "{e}");
         assert!(check("", "host").unwrap_err().contains("pre-0.12"));
-        assert!(is_mismatch_body(409, r#"{"error":"version mismatch: …"}"#));
-        assert!(!is_mismatch_body(409, r#"{"error":"a session named x is already running"}"#));
     }
 }

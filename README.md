@@ -1,233 +1,186 @@
 # po-k
 
-*po-k* — from the Hungarian **pók** (spider): one process on every dev box,
-legs reaching every Claude Code session, one web an agent can pull on.
+*po-k* — from the Hungarian **pók** (spider): one web, with legs reaching every
+box that runs Claude Code.
 
-Drive fleets of Claude Code (CC) instances over zellij from HTTP, and from an
-agent through MCP.
+Start Claude Code sessions on any of your machines, watch them work, answer
+their questions and send them messages, from a web dashboard, over HTTP, or from
+an agent through MCP.
 
 ```
- Hermes (agent) ──stdio MCP──▶ po-k mcp ──HTTP──▶ po-k serve @ange:13658 ──HTTP (one fleet token)──▶ po-k serve @<box>.zrz:13658 ──▶ CC in zellij
-                 ◀── webhook POST (HMAC) ─────────────┘  hub: hosts · proxy · watchers
+ Browser ────WebSocket──┐
+ Agent ──MCP── po-k mcp ┤ po-k serve ◀──WebSocket── po-k @box-1 ── claude -p, claude -p, …
+ webhooks ◀─────────────┘                     ◀──── po-k @box-2 ── claude -p, …
 ```
 
-One binary, `po-k`, four roles:
+One binary:
 
 | command | where | what |
 |---|---|---|
-| `po-k serve` | every box | the HTTP API for local CC sessions **and** the hub: connect other boxes, proxy their API, watch their sessions and fire webhooks |
-| `po-k mcp` | next to the agent | stdio MCP server; talks only to the local `po-k serve` |
-| `po-k cc-mcp` | launched by CC | per-session permission shim (internal) |
-| `po-k export-profile` | once | v1 Xpo-k profiles → CC plugin directories |
+| `po-k serve` | one machine | dashboard, HTTP API, database, webhooks. Runs no Claude itself |
+| `po-k` | every box | the client: connects to the server, waits for commands, runs the sessions |
+| `po-k mcp` | next to an agent | stdio MCP server that talks to `po-k serve` |
+| `po-k status` | anywhere | configuration, and whether the server answers |
 
-No per-box configuration: a session is fully described by its create request
-(directory, model, plugins, MCP servers, agent, system prompt). The only thing
-a box needs is the fleet bearer token. New directories are marked trusted in
-`~/.claude.json` before CC starts, so any folder works as a session `cwd`.
+Clients connect outwards, so a box needs no open port. To run sessions on the
+server's own machine, start a client there too.
 
 ## Install
 
+Needs Rust 1.89 or newer and, for the dashboard, the WASM target and
+[Trunk](https://trunkrs.dev). With [mise](https://mise.jdx.dev):
+
 ```sh
-cargo build --release          # target/release/po-k
+mise run setup     # once: WASM target and Trunk
+mise run build     # target/release/po-k, dashboard included
 ```
 
-`po-k serve` shells out to `zellij` and `claude`; both must be on `$PATH`.
-zellij must be the MCP fork —
-[t44k/zellij `mcp-direct-ipc-refactor`](https://github.com/t44k/zellij/tree/mcp-direct-ipc-refactor),
-built with `--features mcp_server_capability`, with `mcp { enabled true }` in
-its config. `po-k serve` checks this at startup (`zellij mcp --capabilities`
-plus a probe session that must expose its socket under
-`$XDG_RUNTIME_DIR/zellij/` or `~/.cache/zellij/`) and refuses to start
-otherwise.
+Plain `cargo build --release` works as well; the binary then serves whatever
+dashboard was built last, or a page that says there is none.
+
+Every box needs `claude` on its `PATH`, logged in.
 
 ## Quick start
 
+On the server:
+
 ```sh
-# on every box (once): write the token file (fleet key) — config is optional
-po-k init --token "$FLEET_TOKEN"        # or: POK_TOKEN=... po-k serve
-po-k serve                              # 0.0.0.0:13658
-
-# from anywhere on the box network
-TOK=$(cat ~/.config/po-k/auth.token); H="Authorization: Bearer $TOK"
-B=http://box.zrz:13658
-
-curl -s $B/docs | jq .schemas.create_session     # what a create body looks like
-SID=$(curl -s -H "$H" -d '{
-    "cwd": "/workspace",
-    "model": "fable",
-    "plugins": ["/zirzen/base/plugins/sapi"],
-    "mcp_servers": {"linear": {"command": "node", "args": ["/opt/linear-mcp/index.js"], "env": {"LINEAR_ACCESS_TOKEN": "${LINEAR_ACCESS_TOKEN}"}}}
-  }' $B/sessions | jq -r .session_id)
-CUR=$(curl -s -H "$H" -d '{"text":"Review the auth module."}' $B/sessions/$SID/messages | jq -r .cursor)
-curl -s -H "$H" "$B/sessions/$SID/wait?since=$CUR&timeout=600"          # blocks until the turn ends
-curl -s -H "$H" "$B/sessions/$SID/messages?offset=-1&size=5&wait=2"     # the reply
-curl -s -H "$H" -X DELETE $B/sessions/$SID
+po-k serve                         # 0.0.0.0:13658; makes up a token on the first start
+cat ~/.config/po-k/auth.token
 ```
 
-`GET /help` is the full reference; `GET /docs` is its machine-readable twin
-(routes, JSON Schemas for every body, defaults, cursor rules, webhook contract).
-Both are public.
+On every box, with the same token:
 
-## Drive it from Hermes (MCP)
+```sh
+POK_TOKEN=<token> po-k --server ws://myserver:13658    # stores the token; later runs need only --server
+```
 
-The po-k on the agent's box is the hub. Hermes runs `po-k mcp` over stdio; every
-tool takes a `host` (a box name, or `local`).
+Open `http://myserver:13658/` and log in with the token. Pick **New session**,
+choose a box and a directory, and type.
+
+To start both at boot: `po-k serve --install-systemd` on the server, and
+`po-k --install-systemd` on the boxes, with `client.server_url` set in
+`~/.config/po-k/po-k.yaml`.
+
+## HTTP
+
+```sh
+TOK=$(cat ~/.config/po-k/auth.token); H="Authorization: Bearer $TOK"
+B=http://myserver:13658
+
+curl -s -H "$H" $B/hosts | jq -r '.[].host'
+S=$(curl -s -H "$H" -d '{"cwd": "/workspace", "prompt": "Review the auth module."}' $B/hosts/box-1/sessions)
+SID=$(jq -r .session_id <<<"$S"); CUR=$(jq -r .cursor <<<"$S")
+curl -s -H "$H" "$B/sessions/$SID/wait?since=$CUR&timeout=600"     # blocks until Claude is done
+curl -s -H "$H" "$B/sessions/$SID/messages?offset=-1&size=5"       # the answer
+```
+
+`GET /help` is the full reference; `GET /docs` is its machine-readable twin with
+the JSON Schema of every body. Both are public.
+
+## MCP
+
+An agent such as Hermes runs `po-k mcp` over stdio:
 
 ```yaml
-# ~/.hermes/config.yaml
 mcp_servers:
   pok:
-    command: /usr/local/zirzen/current/bin/po-k
+    command: po-k
     args: [mcp]
     env:
-      POK_URL: http://127.0.0.1:13658                       # the local po-k serve
-      POK_TOKEN_FILE: /home/devuser/.config/po-k/auth.token # the fleet key
-      POK_WEBHOOK_URL: http://127.0.0.1:8644/webhooks/pok   # Hermes' webhook adapter
-      POK_WEBHOOK_SECRET_FILE: /home/devuser/.hermes/pok_webhook_secret  # or POK_WEBHOOK_SECRET_ENV (env of *po-k serve*)
-    timeout: 660                                            # `wait` can block for 600 s
-    enabled: true
+      POK_URL: http://127.0.0.1:13658
+      POK_TOKEN_FILE: /home/me/.config/po-k/auth.token
+      POK_WEBHOOK_URL: http://127.0.0.1:8644/webhooks/pok
+      POK_WEBHOOK_SECRET_FILE: /home/me/.hermes/pok_webhook_secret   # readable by po-k serve
+    timeout: 660          # `wait` can block for 600 s
 ```
 
-Tools (`mcp_pok_*` in Hermes): `docs`, `connect`, `hosts`, `host`, `disconnect`,
-`create`, `sessions`, `prompt`, `status`, `wait`, `events`, `pane`, `interrupt`,
-`clear`, `upload`, `cost`, `capabilities`, `permission`, `delete`, `watch`,
-`unwatch`, `watches`.
+Typical flow: `hosts` → `connect(host, meta)` once to set where wake-ups go →
+`create(host, cwd, prompt, wake=true)` → do other work → a signed webhook says
+`finished` or `needs_input` → `events` → `answer`, `permission` or `prompt` →
+`ack`. Without a webhook, `wait` blocks for up to 10 minutes.
 
-Agent flow: `connect(host, meta={chat_id, thread_id})` → `create(host, cwd,
-model, plugins, wake=true)` → `prompt(...)` → do other work → a webhook wakes a
-Hermes turn with `{event: "finished" | "needs_input" | ..., host, session_id,
-boundary_cursor, meta}` → `events(host, session_id, size=10)` → answer or
-`permission(...)`. Without a webhook, `wait(host, session_id)` blocks up to
-10 minutes and returns the status; call it again on `timed_out`.
+## What to know
 
-## The hub
+- **Sessions stop with the client and resume.** When `po-k` on a box stops, its
+  `claude` processes stop too. Each session continues with its next prompt,
+  with its full conversation. A turn that was cut off is shown as needing input.
+- **A lost connection stops nothing.** Events are logged on the box first and
+  sent when the server is back.
+- **Billing.** `claude -p` prefers `ANTHROPIC_API_KEY` over a subscription login
+  whenever it is set. The client warns at startup and the dashboard shows what
+  each box uses.
+- **Taking over in a terminal.** The dashboard shows a `claude --resume …`
+  command for every session. End the turn first, so that two processes do not
+  write one conversation.
+- **Permission mode** defaults to `bypassPermissions`. With another mode, Claude's
+  requests appear in the dashboard and wait for an answer.
 
-`POST /hosts {"host": "jamail-c1", "webhook": {"url", "secret_env"}, "meta": {...}}`
-probes the box and remembers it. Then every session route is available as
-`/hosts/{host}/sessions/...` — a transparent proxy with the same bodies and
-status codes. `POST /hosts/{host}/sessions` with `"wake": true` also starts a
-**watch**: the hub long-polls the remote `/wait` and POSTs a signed envelope to
-the webhook on every boundary.
+## Security
 
-| event | when |
-|---|---|
-| `finished` | the turn ended (status `idle`) |
-| `needs_input` | a `permission_request` or `user_question` is outstanding |
-| `ended` | the session ended; watch done |
-| `connection_lost` / `connection_restored` | the box stopped / resumed answering |
-| `session_lost` | the box no longer knows the session |
-| `auth_failed` | the box rejected the fleet token |
-| `version_mismatch` | the box runs a different po-k build |
+Whoever has the token can run commands on every connected box.
 
-Headers: `x-webhook-signature` (hex HMAC-SHA256 of the exact body under the
-secret named by `secret_env`/`secret_file`), `x-request-id`
-(`<watch_id>:<event>:<boundary>`, dedupe key), `x-pok-event: pok_notification`.
-Bodies carry metadata only, never CC prose; `meta` is echoed verbatim so the
-woken turn knows which conversation asked. Watches are persisted and respawned
-when `po-k serve` restarts.
-
-## Plugins instead of profiles
-
-Everything a session should know or be able to do is a CC plugin directory
-(`CLAUDE.md`, `agents/`, `skills/`, `.mcp.json`, `hooks/`) or a `.zip`/URL, passed
-as `plugins: [...]`. Shared plugins live in the zirzen base layer
-(`/zirzen/base/plugins/<name>` inside every box). The v1 Xpo-k profiles were
-converted once:
-
-```sh
-po-k export-profile --db ~/.config/xpo-k/profiles.db --out ~/c/zirzen/defaults/plugins
-# credentials in MCP env/headers become ${NAME}; export them on the box
-```
-
-Settings (model, effort, permission mode) cannot ride in a plugin — pass them on
-create.
-
-## Cursors
-
-| Cursor | Where | Use |
-|---|---|---|
-| **tail** | `cursor` on `/status`, `/wait`; `next_cursor` on `/events` | paging: `/events?offset=<tail>` |
-| **boundary** | `boundary_cursor` on `/status`, `/wait`; `cursor` from `POST /messages`; every webhook | `/wait?since=<boundary>` |
-
-Never arm `/wait` with a tail cursor: the tailer flushes the turn's last
-`assistant_message` after the Stop hook, so the tail is usually higher than the
-boundary and the wait would block until the *next* turn. Read the transcript with
-`wait=2` after `/wait` returns.
-
-## Permissions
-
-CC runs with `--permission-prompt-tool mcp__po-k__approve`. Anything it still
-asks becomes a `permission_request` event, the session shows `awaiting_input`,
-a watch fires `needs_input`. Answer with
-`POST /sessions/{id}/permission_requests/{req_id} {"behavior": "allow"|"deny"}`
-within 300 s (else auto-deny).
+- Everything but `/health`, `/help`, `/docs` and the login page needs the token.
+  The dashboard exchanges it for an HttpOnly, SameSite=Strict cookie that lasts
+  30 days; a new token ends all logins.
+- There is no TLS built in. Outside a private network put a reverse proxy in
+  front and use `wss://`. It has to pass WebSockets, the `Host` header and
+  `X-Forwarded-Proto`.
+- Transcripts are untrusted text. The dashboard drops raw HTML, keeps only
+  `http(s)` and `mailto` links, and runs under a strict content security policy.
+- Webhooks are always signed. Secrets are referenced by variable name or file
+  path, never stored.
 
 ## Configuration
 
-`~/.config/po-k/po-k.yaml` — both keys optional, a missing file means defaults:
+`~/.config/po-k/po-k.yaml`; every key is optional:
 
 ```yaml
 auth:
   bearer_token_file: ~/.config/po-k/auth.token
 server:
   bind: 0.0.0.0:13658
+client:
+  server_url: ws://myserver:13658
+  name: ""          # default: the host name
+  claude: claude    # the executable
 ```
 
-| env / flag | applies to | meaning |
-|---|---|---|
-| `POK_CONFIG` / `--config` | serve, init | config file path |
-| `POK_BIND` / `--bind` | serve | listen address |
-| `POK_TOKEN_FILE` / `--token-file` | serve, mcp | bearer token file |
-| `POK_TOKEN` / `--token` | serve, init, mcp | token value; `serve`/`init` write it to the file (0600) |
-| `POK_DB` / `--db` | serve | events + hub database (default `~/.config/po-k/events.db`) |
-| `POK_URL` | mcp | the local `po-k serve` (default `http://127.0.0.1:13658`) |
-| `POK_WEBHOOK_URL`, `POK_WEBHOOK_SECRET_FILE` / `POK_WEBHOOK_SECRET_ENV`, `POK_META` | mcp | defaults for `wake`/`watch`/`connect` |
-| `POK_HOST_SUFFIX`, `POK_PORT` | serve (hub) | how a bare box name becomes a URL (`.zrz`, `13658`) |
-| `POK_WEBHOOK_SECRET` (or whatever `secret_env` names) | serve (hub) | the HMAC secret, read at send time |
+| flag | variable | for | meaning |
+|---|---|---|---|
+| `--config` | `POK_CONFIG` | all | config file |
+| `--token-file`, `--token` | `POK_TOKEN_FILE`, `POK_TOKEN` | all | the fleet token; a given value is written to the file (mode 0600) |
+| `--bind`, `--db` | `POK_BIND`, `POK_DB` | `serve` | address; database (`~/.config/po-k/server.db`) |
+| `--server`, `--name`, `--claude`, `--state-dir` | `POK_SERVER`, `POK_NAME`, `POK_CLAUDE`, `POK_STATE_DIR` | client | see above; session state (`~/.local/state/po-k`) |
+| `--url` | `POK_URL` | `mcp` | the server |
+| `--webhook-url`, `--webhook-secret-env`, `--webhook-secret-file`, `--meta` | `POK_WEBHOOK_URL`, `POK_WEBHOOK_SECRET_ENV`, `POK_WEBHOOK_SECRET_FILE`, `POK_META` | `mcp` | defaults for `create`, `watch`, `connect` |
 
-Fixed defaults a request can override per session: model `fable`, effort
-`xhigh`, permission mode `bypassPermissions`, permission timeout 300 s, slash
-commands disabled, zellij session `po-k-<name>`.
+Server and clients must be the same version; a different one is refused with a
+message that names both.
 
-## Version handshake
+## Code
 
-Every po-k → po-k request (hub → box, `po-k mcp` → local serve) carries
-`x-pok-version`; a different build is refused with a 409 naming both versions,
-and `POST /hosts` also compares the remote `/health` version. Deploy the same
-build everywhere before connecting boxes.
+- `crates/pok-proto` — frames, events and the status rules, shared by server,
+  client and dashboard
+- `crates/po-k` — the binary: `server/`, `client/`, `cmd/`
+- `crates/pok-web` — the dashboard ([Leptos](https://leptos.dev), compiled to WASM)
+- `crates/pok-tests` — end-to-end tests with a scripted stand-in for `claude`
 
-## Security
+`mise run test` runs everything; the tests start no real Claude.
+`crates/po-k/tests/fixtures/stream/` holds recorded `claude -p` traffic.
 
-- One fleet token: every po-k accepts it and the hub uses it to call the
-  others. A leak exposes every box — keep it in the base layer at mode 0600.
-- `serve` binds `0.0.0.0` because the box network is private. Every route
-  except `/health`, `/help`, `/docs` is bearer-protected, including CC's own
-  hook and permission callbacks. No TLS: tunnel if a box is ever reachable
-  from outside.
-- Webhooks are always signed; unsigned targets are refused. Secrets are
-  referenced by env var name or file path, never stored or echoed.
+## Upgrading from 0.13
 
-## Layout
-
-```
-~/.config/po-k/
-  po-k.yaml · auth.token
-  events.db                          # sessions, events, hub hosts + watches
-~/.cache/po-k/sessions/<sid>/
-  hooks.json                         # --settings: po-k's hooks + owned settings keys
-  mcp.json                           # --mcp-config: request servers + po-k cc-mcp (last)
-  system_prompt.md                   # --append-system-prompt-file (when given)
-```
-
-CC's transcripts live under `~/.claude/projects/<sanitized-cwd>/`; po-k tails
-them, never copies.
-
-## Upgrading from v1 (Xpo-k)
-
-- Delete Xpo-k; the hub replaces routing, and watches + webhooks replace
-  subscriptions. There is no profile store: export profiles to plugins.
-- The port moved 7070 → 13658 and the callback URL is baked into each running
-  session's `hooks.json`, so recreate sessions that were alive during the
-  upgrade (recovery logs each one whose URL no longer matches).
-- `po-k mcp --session-id …` (the old shim invocation in already-generated
-  `mcp.json` files) still works; new sessions use `po-k cc-mcp`.
+- Replace the binary everywhere, then run `po-k serve` on one machine and `po-k`
+  on the boxes. zellij is no longer needed.
+- Sessions running in zellij are not carried over. Finish them first, or
+  continue them by hand with `claude --resume`. The old `events.db` is left
+  alone; the new database is `server.db`.
+- API: sessions are created with `POST /hosts/{host}/sessions` (`POST /sessions`
+  is gone), the host `local` is gone, and so are `pane` and `keys`: questions and
+  permissions are answered through `permission_requests`, or in MCP with `answer`
+  and `permission`.
+- `POST /hosts` (MCP `connect`) no longer takes addresses; boxes connect by
+  themselves under their own name.
+- Permission requests wait until they are answered. Set
+  `permission_timeout_secs` to get the old automatic denial.

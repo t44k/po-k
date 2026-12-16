@@ -1,0 +1,270 @@
+//! The connection to `po-k serve`: dial, introduce, replay what the server
+//! lacks, then pass events up and commands down. Reconnects forever.
+
+use anyhow::{Context, Result};
+use futures::{SinkExt, StreamExt};
+use pok_proto::{ClientFrame, Event, Hello, Reply, ServerFrame, CLIENT_WS_PATH, PROTO_VERSION};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+
+use super::uplink::Up;
+use super::Client;
+use crate::version;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const PING_EVERY: Duration = Duration::from_secs(15);
+/// No traffic at all (not even a pong) for this long means the line is dead.
+const DEAD_AFTER: Duration = Duration::from_secs(45);
+const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Wait this long after a refusal that a retry will not fix by itself.
+const REFUSED_BACKOFF: Duration = Duration::from_secs(60);
+/// Events per frame, by count and by size.
+const BATCH: usize = 200;
+const BATCH_BYTES: usize = 1024 * 1024;
+
+/// `po-k serve` did not let us in.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct Refused(String);
+
+/// Turn what a person types (`box`, `box:13658`, `http://…`, `wss://…/pok`)
+/// into the WebSocket URL.
+pub fn ws_url(server: &str) -> Result<String> {
+    let s = server.trim().trim_end_matches('/');
+    if s.is_empty() {
+        anyhow::bail!("no server given");
+    }
+    let (scheme, rest) = match s.split_once("://") {
+        Some(("ws" | "http", r)) => ("ws", r),
+        Some(("wss" | "https", r)) => ("wss", r),
+        Some((other, _)) => anyhow::bail!("unsupported scheme {other}:// in {server:?}; use ws:// or wss://"),
+        None => ("ws", s),
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(i) => rest.split_at(i),
+        None => (rest, ""),
+    };
+    // `[::1]:80` has its port after the bracket.
+    let has_port = authority.rsplit(']').next().is_some_and(|t| t.contains(':'));
+    let port = if has_port || scheme == "wss" { String::new() } else { format!(":{}", crate::defaults::PORT) };
+    let path = path.strip_suffix(CLIENT_WS_PATH).unwrap_or(path);
+    Ok(format!("{scheme}://{authority}{port}{path}{CLIENT_WS_PATH}"))
+}
+
+/// Stay connected until the future is dropped.
+pub async fn run(client: Arc<Client>, url: String, token: String) {
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let started = Instant::now();
+        let end = connect(&client, &url, &token).await;
+        client.uplink.disconnected();
+        // A connection that held for a while starts the backoff over.
+        if started.elapsed() > DEAD_AFTER {
+            backoff = Duration::from_secs(1);
+        }
+        let wait = match end {
+            Ok(()) => {
+                tracing::warn!(%url, "server closed the connection");
+                backoff
+            }
+            Err(e) if e.is::<Refused>() => {
+                tracing::error!(%url, error = %e, "the server refused this client");
+                REFUSED_BACKOFF
+            }
+            Err(e) => {
+                tracing::warn!(%url, error = %format!("{e:#}"), retry_in = ?backoff, "no connection to the server");
+                backoff
+            }
+        };
+        // Up to 25 % jitter, so a fleet does not come back in one instant.
+        tokio::time::sleep(wait.mul_f64(1.0 + rand::random::<f64>() / 4.0)).await;
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+async fn connect(client: &Arc<Client>, url: &str, token: &str) -> Result<()> {
+    let mut req = url.into_client_request().with_context(|| format!("invalid server URL {url}"))?;
+    req.headers_mut().insert("authorization", format!("Bearer {token}").parse().context("the token is not a valid header value")?);
+    req.headers_mut().insert(version::HEADER, version::VERSION.parse().expect("version"));
+    let ws = match tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(req)).await {
+        Err(_) => anyhow::bail!("no answer within {} s", CONNECT_TIMEOUT.as_secs()),
+        Ok(Err(WsError::Http(resp))) => {
+            let status = resp.status();
+            let body = resp.body().as_ref().map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
+            let error = serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| v["error"].as_str().map(str::to_string));
+            let text = format!("HTTP {status}: {}", error.unwrap_or(body));
+            if status.is_client_error() {
+                return Err(Refused(text).into());
+            }
+            anyhow::bail!(text)
+        }
+        Ok(r) => r?.0,
+    };
+    let (mut tx, mut rx) = ws.split();
+
+    // Collect changes from here on; what came before is in the Hello.
+    client.uplink.connected();
+    let hello = Hello { proto: PROTO_VERSION, instance: client.instance.clone(), info: client.info(), sessions: client.sessions() };
+    send(&mut tx, &ClientFrame::Hello(Box::new(hello))).await?;
+
+    let mut cursors: HashMap<String, i64> = HashMap::new();
+    let mut welcome = false;
+    let (reply_tx, mut replies) = mpsc::unbounded_channel::<(u64, Reply)>();
+    let mut ping = tokio::time::interval(PING_EVERY);
+    let mut last_heard = Instant::now();
+    loop {
+        tokio::select! {
+            m = rx.next() => {
+                last_heard = Instant::now();
+                let text = match m {
+                    None | Some(Ok(Message::Close(_))) => return Ok(()),
+                    Some(Err(e)) => return Err(e.into()),
+                    Some(Ok(Message::Text(t))) => t,
+                    Some(Ok(_)) => continue,
+                };
+                match serde_json::from_str(&text).context("unreadable frame from the server")? {
+                    ServerFrame::Refused { error } => return Err(Refused(error).into()),
+                    ServerFrame::Welcome { have } => {
+                        welcome = true;
+                        client.uplink.welcomed();
+                        tracing::info!(%url, host = %client.info().host, sessions = client.sessions().len(), "connected");
+                        cursors = have.into_iter().collect();
+                        for s in client.sessions() {
+                            let sid = &s.session_id;
+                            if let (Some(have), Some(shared)) = (cursors.get(sid), client.shared(sid)) {
+                                shared.log.lock().unwrap().skip_to(*have);
+                                client.acked(sid, *have);
+                            }
+                            send_events(client, &mut tx, &mut cursors, sid).await?;
+                        }
+                    }
+                    ServerFrame::Ack { sid, seq } => client.acked(&sid, seq),
+                    ServerFrame::Watch { sid, on } => client.uplink.watch(&sid, on),
+                    ServerFrame::Command { id, command } => {
+                        let answer = client.execute(command);
+                        let reply_tx = reply_tx.clone();
+                        tokio::spawn(async move {
+                            let _ = reply_tx.send((id, answer.await));
+                        });
+                    }
+                }
+            }
+            up = client.uplink.next(), if welcome => forward(client, &mut tx, &mut cursors, up).await?,
+            Some((id, reply)) = replies.recv() => {
+                // What the command caused goes first: whoever sees the reply
+                // can rely on finding its events.
+                while let Some(up) = client.uplink.try_next() {
+                    forward(client, &mut tx, &mut cursors, up).await?;
+                }
+                send(&mut tx, &ClientFrame::Reply { id, reply }).await?;
+            }
+            _ = ping.tick() => {
+                if last_heard.elapsed() > DEAD_AFTER {
+                    anyhow::bail!("the server has been silent for {} s", DEAD_AFTER.as_secs());
+                }
+                tokio::time::timeout(SEND_TIMEOUT, tx.send(Message::Ping(Default::default()))).await.context("send timed out")??;
+            }
+        }
+    }
+}
+
+type Tx = futures::stream::SplitSink<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, Message>;
+
+async fn send(tx: &mut Tx, frame: &ClientFrame) -> Result<()> {
+    let text = serde_json::to_string(frame)?;
+    tokio::time::timeout(SEND_TIMEOUT, tx.send(Message::Text(text.into()))).await.context("send timed out")??;
+    Ok(())
+}
+
+async fn forward(client: &Client, tx: &mut Tx, cursors: &mut HashMap<String, i64>, up: Up) -> Result<()> {
+    match up {
+        Up::Events(sid) => send_events(client, tx, cursors, &sid).await,
+        Up::Session(sid) => match client.shared(&sid) {
+            Some(s) => {
+                cursors.entry(sid).or_insert(0);
+                send(tx, &ClientFrame::Session { session: Box::new(s.info()) }).await
+            }
+            None => Ok(()),
+        },
+        Up::Delta(sid, delta) => send(tx, &ClientFrame::Delta { sid, delta }).await,
+        Up::Host => send(tx, &ClientFrame::Host { info: Box::new(client.info()) }).await,
+    }
+}
+
+/// Send everything after the session's cursor. Replay after a reconnect and
+/// live events take this same path, so order and completeness do not depend
+/// on when the connection dropped.
+///
+/// The server takes events only for sessions it has heard of, so one without
+/// a cursor on this connection is introduced first.
+async fn send_events(client: &Client, tx: &mut Tx, cursors: &mut HashMap<String, i64>, sid: &str) -> Result<()> {
+    let Some(shared) = client.shared(sid) else { return Ok(()) };
+    if !cursors.contains_key(sid) {
+        send(tx, &ClientFrame::Session { session: Box::new(shared.info()) }).await?;
+    }
+    let cursor = cursors.entry(sid.to_string()).or_insert(0);
+    loop {
+        let events = shared.log.lock().unwrap().since(*cursor, BATCH)?;
+        if events.is_empty() {
+            return Ok(());
+        }
+        for events in split_by_size(events) {
+            let last = events.last().map(|e| e.seq).unwrap_or(*cursor);
+            send(tx, &ClientFrame::Events { sid: sid.into(), events }).await?;
+            *cursor = last;
+        }
+    }
+}
+
+fn split_by_size(events: Vec<Event>) -> Vec<Vec<Event>> {
+    let mut out: Vec<Vec<Event>> = Vec::new();
+    let mut size = 0;
+    for e in events {
+        let n = e.payload.to_string().len();
+        if out.is_empty() || size + n > BATCH_BYTES {
+            out.push(Vec::new());
+            size = 0;
+        }
+        size += n;
+        out.last_mut().expect("pushed").push(e);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn server_addresses_people_type() {
+        for (input, url) in [
+            ("box", "ws://box:13658/client"),
+            ("box:80", "ws://box:80/client"),
+            ("http://box:13658/", "ws://box:13658/client"),
+            ("ws://127.0.0.1:7000", "ws://127.0.0.1:7000/client"),
+            ("https://pok.example.com", "wss://pok.example.com/client"),
+            ("wss://example.com/pok/", "wss://example.com/pok/client"),
+            ("wss://example.com/pok/client", "wss://example.com/pok/client"),
+            ("[::1]", "ws://[::1]:13658/client"),
+            ("[::1]:99", "ws://[::1]:99/client"),
+        ] {
+            assert_eq!(ws_url(input).unwrap(), url, "{input}");
+        }
+        assert!(ws_url("ftp://x").is_err());
+        assert!(ws_url("  ").is_err());
+    }
+
+    #[test]
+    fn big_events_travel_in_their_own_frames() {
+        let ev = |seq, n: usize| Event { seq, ts: String::new(), kind: "k".into(), payload: json!("x".repeat(n)) };
+        let parts = split_by_size(vec![ev(1, 10), ev(2, BATCH_BYTES), ev(3, 10), ev(4, 10)]);
+        assert_eq!(parts.iter().map(|p| p.iter().map(|e| e.seq).collect::<Vec<_>>()).collect::<Vec<_>>(), [vec![1], vec![2], vec![3, 4]]);
+    }
+}

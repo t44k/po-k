@@ -1,10 +1,9 @@
 //! Bearer-token auth.
 //!
-//! One token per po-k (in a fleet: one token for every po-k). Loaded from
-//! `auth.bearer_token_file`; `POK_TOKEN` can seed that file at startup. Every
-//! route except `/health`, `/help` and `/docs` requires
-//! `Authorization: Bearer <token>` — including CC's own hook + permission
-//! callbacks, which already send it.
+//! One token for the whole fleet: server, clients, agents and the dashboard
+//! login. Loaded from `auth.bearer_token_file`; `POK_TOKEN` can seed that file
+//! at startup. Every route except `/health`, `/help`, `/docs` and the
+//! dashboard's files requires `Authorization: Bearer <token>`.
 
 use anyhow::{Context, Result};
 use axum::body::Body;
@@ -24,11 +23,8 @@ pub struct Token {
 }
 
 impl Token {
-    #[cfg(test)]
-    pub fn __test_new(value: String) -> Self {
-        Self {
-            value: Arc::new(value),
-        }
+    pub fn new(value: impl Into<String>) -> Self {
+        Self { value: Arc::new(value.into()) }
     }
 
     pub fn from_file(path: &Path) -> Result<Self> {
@@ -46,8 +42,7 @@ impl Token {
         })
     }
 
-    /// The raw secret — baked into per-session hooks.json / mcp.json and used
-    /// by the hub to call remote po-ks. Treat as sensitive.
+    /// The raw secret. Treat as sensitive.
     pub fn raw(&self) -> &str {
         &self.value
     }
@@ -129,7 +124,7 @@ mod tests {
 
     #[test]
     fn matches_exact() {
-        let t = Token::__test_new("abc".into());
+        let t = Token::new("abc");
         assert!(t.matches("abc"));
         assert!(!t.matches("abd"));
         assert!(!t.matches("ab"));

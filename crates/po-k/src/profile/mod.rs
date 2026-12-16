@@ -1,17 +1,15 @@
 //! v1 profiles → CC plugin directories.
 //!
-//! po-k v2 has no profile store: a session names the plugin directories it
-//! wants and CC loads them. This module keeps just enough of the v1 profile
-//! system to (a) render one exported profile into a plugin directory
-//! (`po-k export-profile`) and (b) serialise an [`McpServer`] into the
-//! `.mcp.json` entry shape that both the export and the per-session
-//! `mcp.json` use.
+//! A session names the plugin directories it wants and Claude Code loads them.
+//! This module keeps just enough of the v1 profile system to render one
+//! exported profile into such a directory (`po-k export-profile`).
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 pub mod types;
+use pok_proto::McpServer;
 pub use types::*;
 
 /// One `.mcp.json` entry from an [`McpServer`]. `redact_env` replaces every
@@ -90,7 +88,7 @@ pub fn render_plugin_dir(out: &Path, profile: &Profile, redact_env: bool) -> Res
         let mut servers = serde_json::Map::new();
         for (name, s) in &profile.mcp_servers {
             if name == "po-k" {
-                continue; // reserved for po-k's own permission server
+                continue; // v1 po-k's own permission server
             }
             if redact_env {
                 env_names.extend(s.env.keys().cloned());

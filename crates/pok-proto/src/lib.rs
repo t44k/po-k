@@ -1,0 +1,356 @@
+//! Wire types shared by `po-k serve`, the `po-k` client and the web dashboard.
+//!
+//! Serde only — this crate also compiles to WebAssembly. Three links use it:
+//!
+//!   - client ↔ server over the WebSocket at `/client` ([`ClientFrame`],
+//!     [`ServerFrame`]): the client dials out, reports its sessions and their
+//!     events, and executes [`Command`]s;
+//!   - browser ↔ server over the WebSocket at `/ui/ws` ([`UiRequest`],
+//!     [`UiFrame`]);
+//!   - everyone who needs a session's status folds its events with
+//!     [`StatusFold`].
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+
+mod create;
+pub mod kinds;
+mod status;
+
+pub use create::{slugify, AutopilotConfig, CreateRequest, McpServer, DEFAULT_CONTINUE_PROMPT};
+pub use create::{EFFORTS, PERMISSION_MODES};
+pub use status::{Status, StatusFold};
+
+/// Bumped whenever a frame changes incompatibly. A client with another number
+/// is refused at connection time.
+pub const PROTO_VERSION: u32 = 1;
+/// Path of the client WebSocket on the server.
+pub const CLIENT_WS_PATH: &str = "/client";
+/// Path of the dashboard WebSocket on the server.
+pub const UI_WS_PATH: &str = "/ui/ws";
+
+/// One entry of a session's ordered event log. `seq` starts at 1 and is
+/// assigned by the client that runs the session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    pub seq: i64,
+    pub ts: String,
+    pub kind: String,
+    #[serde(default)]
+    pub payload: Value,
+}
+
+/// Everything about a session that is not in its event log.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionInfo {
+    pub session_id: String,
+    /// Claude Code's own session id: what `claude --resume` takes. Changes on
+    /// `clear`; po-k's `session_id` does not.
+    pub cc_session_id: String,
+    pub name: String,
+    pub cwd: String,
+    pub model: String,
+    pub effort: String,
+    pub permission_mode: String,
+    pub agent: Option<String>,
+    pub plugins: Vec<String>,
+    /// Names of the extra MCP servers the create request supplied.
+    pub mcp_servers: Vec<String>,
+    pub profile: Option<String>,
+    pub autopilot: Option<AutopilotConfig>,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    /// Is a `claude` process running right now? An idle session without one is
+    /// resumed by its next prompt.
+    pub running: bool,
+    pub pid: Option<u32>,
+    pub last_seq: i64,
+}
+
+/// A model the box's Claude Code offers.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelInfo {
+    pub value: String,
+    pub name: String,
+    pub description: String,
+    pub efforts: Vec<String>,
+}
+
+/// A named session preset available on a box.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProfileInfo {
+    pub name: String,
+    pub source: String,
+    pub description: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permission_mode: Option<String>,
+    pub autopilot: Option<AutopilotConfig>,
+    pub error: Option<String>,
+}
+
+/// What a client says about its box.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostInfo {
+    pub host: String,
+    pub version: String,
+    pub os: String,
+    pub home: String,
+    /// `claude --version`, or `None` while unknown.
+    pub claude_version: Option<String>,
+    /// Why Claude Code cannot be used on this box, if it cannot.
+    pub claude_error: Option<String>,
+    /// How Claude Code authenticates: `api_key`, or the subscription's name.
+    pub auth: Option<String>,
+    pub models: Vec<ModelInfo>,
+    pub profiles: Vec<ProfileInfo>,
+}
+
+/// Live output that is never stored; the finished text follows as an event.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Delta {
+    /// A new assistant message begins: drop any live text.
+    Start,
+    Text { text: String },
+    Thinking { text: String },
+    /// Claude is writing a tool call.
+    Tool { name: String },
+    /// The API is being retried, or similar; shown until the next delta.
+    Note { text: String },
+}
+
+/// An answer to a `permission_request` or `user_question` event.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Answer {
+    /// `allow` or `deny`. For a question: `allow` with `answers`, or `deny` to
+    /// decline it.
+    pub behavior: String,
+    /// Reason shown to Claude when denying.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// For a `user_question`: question text → chosen label, free text, or an
+    /// array of labels for a multi-select question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<Map<String, Value>>,
+    /// Also apply the permission changes Claude Code suggested with the
+    /// request (e.g. stop asking about this for the rest of the session).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remember: bool,
+}
+
+/// Something the server asks a client to do. Every command is answered with a
+/// [`Reply`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum Command {
+    Create { request: Box<CreateRequest> },
+    Send { sid: String, text: String },
+    Interrupt { sid: String },
+    Clear { sid: String },
+    SetModel { sid: String, model: String },
+    SetPermissionMode { sid: String, mode: String },
+    Answer { sid: String, request_id: String, answer: Answer },
+    Upload { sid: String, filename: String, content_base64: String },
+    /// Sub-directories of `path`, to pick a working directory.
+    ListDir { path: String },
+    Delete { sid: String },
+}
+
+impl Command {
+    /// The session a command is about, if any.
+    pub fn sid(&self) -> Option<&str> {
+        match self {
+            Command::Create { .. } | Command::ListDir { .. } => None,
+            Command::Send { sid, .. }
+            | Command::Interrupt { sid }
+            | Command::Clear { sid }
+            | Command::SetModel { sid, .. }
+            | Command::SetPermissionMode { sid, .. }
+            | Command::Answer { sid, .. }
+            | Command::Upload { sid, .. }
+            | Command::Delete { sid } => Some(sid),
+        }
+    }
+}
+
+/// Outcome of a command: an HTTP status plus the JSON body the HTTP API
+/// returns for it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Reply {
+    pub status: u16,
+    #[serde(default)]
+    pub body: Value,
+}
+
+impl Reply {
+    pub fn ok(body: Value) -> Self {
+        Reply { status: 200, body }
+    }
+    pub fn error(status: u16, message: impl Into<String>) -> Self {
+        Reply { status, body: serde_json::json!({ "error": message.into() }) }
+    }
+    pub fn is_ok(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+    /// The `error` text of a failed reply.
+    pub fn error_text(&self) -> String {
+        self.body
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("HTTP {}", self.status))
+    }
+}
+
+/// First frame a client sends.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Hello {
+    pub proto: u32,
+    /// Random id persisted on the box. A reconnect with the same id replaces
+    /// the previous connection; another id may not take over the host name.
+    pub instance: String,
+    pub info: HostInfo,
+    /// Live sessions, plus ended ones whose events the server may still lack.
+    pub sessions: Vec<SessionInfo>,
+}
+
+/// Client → server.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientFrame {
+    Hello(Box<Hello>),
+    /// The box's details changed (e.g. the model list arrived).
+    Host { info: Box<HostInfo> },
+    Session { session: Box<SessionInfo> },
+    Events { sid: String, events: Vec<Event> },
+    Delta { sid: String, delta: Delta },
+    Reply { id: u64, reply: Reply },
+}
+
+/// Server → client.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerFrame {
+    /// Accepted. `have` is the last event the server stored per session; the
+    /// client sends everything after it.
+    Welcome { have: BTreeMap<String, i64> },
+    /// Refused for good (protocol mismatch, host name taken).
+    Refused { error: String },
+    /// Events up to `seq` are stored.
+    Ack { sid: String, seq: i64 },
+    /// Is anybody looking at this session? Deltas are only sent while true.
+    Watch { sid: String, on: bool },
+    Command { id: u64, command: Command },
+}
+
+/// A session as the server knows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionView {
+    pub host: String,
+    pub status: Status,
+    /// `seq` of the event that decides `status`; what `/wait?since=` takes.
+    pub boundary_cursor: i64,
+    /// `last_event_seq`, the tail of the log.
+    pub cursor: i64,
+    pub cost_usd: f64,
+    #[serde(flatten)]
+    pub info: SessionInfo,
+}
+
+/// A box as the server knows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostView {
+    pub connected: bool,
+    pub last_seen_at: Option<String>,
+    #[serde(flatten)]
+    pub info: HostInfo,
+}
+
+/// Browser → server.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum UiRequest {
+    /// Follow one session. `since: None` = start with the latest page.
+    Open { sid: String, since: Option<i64> },
+    Close { sid: String },
+    /// Events before `before`, oldest first.
+    Older { sid: String, before: i64 },
+    Command { id: u64, host: String, command: Command },
+    /// Delete an ended session with its transcript.
+    Purge { id: u64, sid: String },
+    /// Forget a box that is gone.
+    ForgetHost { id: u64, host: String },
+}
+
+/// Server → browser.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum UiFrame {
+    Snapshot { version: String, hosts: Vec<HostView>, sessions: Vec<SessionView> },
+    Host { host: Box<HostView> },
+    HostRemoved { host: String },
+    Session { session: Box<SessionView> },
+    SessionRemoved { sid: String },
+    /// Answer to `Open`: the latest events. Replaces what the browser had.
+    Page { sid: String, events: Vec<Event>, more: bool },
+    /// New events, in order. May repeat some the browser already has.
+    Events { sid: String, events: Vec<Event> },
+    /// Answer to `Older`. `more: false` = the start of the log is reached.
+    Older { sid: String, events: Vec<Event>, more: bool },
+    Delta { sid: String, delta: Delta },
+    Reply { id: u64, reply: Reply },
+    /// The browser fell behind; it must reopen its session.
+    Resync,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn frames_are_tagged_and_round_trip() {
+        let f = ClientFrame::Events {
+            sid: "s".into(),
+            events: vec![Event { seq: 1, ts: "t".into(), kind: "stop".into(), payload: json!({}) }],
+        };
+        let v = serde_json::to_value(&f).unwrap();
+        assert_eq!(v["type"], "events");
+        assert_eq!(serde_json::from_value::<ClientFrame>(v).unwrap(), f);
+
+        let f = ServerFrame::Command { id: 7, command: Command::Send { sid: "s".into(), text: "hi".into() } };
+        let v = serde_json::to_value(&f).unwrap();
+        assert_eq!(v, json!({ "type": "command", "id": 7, "command": { "cmd": "send", "sid": "s", "text": "hi" } }));
+        assert_eq!(serde_json::from_value::<ServerFrame>(v).unwrap(), f);
+    }
+
+    #[test]
+    fn session_view_is_flat() {
+        let v = serde_json::to_value(SessionView {
+            host: "box".into(),
+            status: Status::Idle,
+            boundary_cursor: 3,
+            cursor: 4,
+            cost_usd: 0.5,
+            info: SessionInfo { session_id: "s".into(), ..Default::default() },
+        })
+        .unwrap();
+        assert_eq!(v["session_id"], "s");
+        assert_eq!(v["status"], "idle");
+        assert_eq!(v["host"], "box");
+    }
+
+    #[test]
+    fn a_newer_client_may_add_fields() {
+        let i: HostInfo = serde_json::from_value(json!({ "host": "a", "shiny": true })).unwrap();
+        assert_eq!(i.host, "a");
+    }
+}

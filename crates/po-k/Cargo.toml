@@ -6,7 +6,11 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 rust-version.workspace = true
-description = "Drive Claude Code sessions inside zellij over HTTP, with a hub + MCP front-end for agents."
+description = "Run Claude Code sessions on any of your machines from one server: web dashboard, HTTP API, MCP front-end for agents."
+
+[lib]
+name = "po_k"
+path = "src/lib.rs"
 
 [[bin]]
 name = "po-k"
@@ -21,8 +25,11 @@ clap = { workspace = true }
 futures = { workspace = true }
 hmac = { workspace = true }
 indexmap = { workspace = true }
+nix = { workspace = true }
+pok-proto = { workspace = true, features = ["schema"] }
 rand = { workspace = true }
 reqwest = { workspace = true }
+rust-embed = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -33,6 +40,8 @@ sqlx = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
+tokio-tungstenite = { workspace = true }
+tower = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
@@ -40,4 +49,3 @@ uuid = { workspace = true }
 [dev-dependencies]
 http-body-util = { workspace = true }
 tempfile = { workspace = true }
-tower = { workspace = true }
