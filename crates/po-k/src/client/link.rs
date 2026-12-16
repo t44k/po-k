@@ -3,13 +3,19 @@
 
 use anyhow::{Context, Result};
 use futures::{SinkExt, StreamExt};
-use pok_proto::{ClientFrame, Event, Hello, Reply, ServerFrame, CLIENT_WS_PATH, PROTO_VERSION};
+use pok_proto::{ClientFrame, Event, Hello, Reply, ServerFrame, CLIENT_WS_PATH, MAX_FRAME_BYTES, PROTO_VERSION};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::client::Request;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use super::uplink::Up;
@@ -88,11 +94,55 @@ pub async fn run(client: Arc<Client>, url: String, token: String) {
     }
 }
 
+/// A TCP stream that knows when something last came in. A large frame can take
+/// longer than [`DEAD_AFTER`], and counts only once it is complete; its bytes
+/// show that the line is alive.
+struct Heard {
+    tcp: TcpStream,
+    last: Arc<Mutex<Instant>>,
+}
+
+impl AsyncRead for Heard {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let r = Pin::new(&mut self.tcp).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            *self.last.lock().unwrap() = Instant::now();
+        }
+        r
+    }
+}
+
+impl AsyncWrite for Heard {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.tcp).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_shutdown(cx)
+    }
+}
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<Heard>>;
+
+async fn dial(req: Request, last: Arc<Mutex<Instant>>) -> Result<Ws, WsError> {
+    let uri = req.uri();
+    let host = uri.host().unwrap_or_default().trim_matches(['[', ']']).to_string();
+    let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("wss") { 443 } else { 80 });
+    let tcp = TcpStream::connect((host, port)).await.map_err(WsError::Io)?;
+    // A prompt with files arrives as one frame.
+    let limits = WebSocketConfig::default().max_message_size(Some(MAX_FRAME_BYTES)).max_frame_size(Some(MAX_FRAME_BYTES));
+    Ok(tokio_tungstenite::client_async_tls_with_config(req, Heard { tcp, last }, Some(limits), None).await?.0)
+}
+
 async fn connect(client: &Arc<Client>, url: &str, token: &str) -> Result<()> {
     let mut req = url.into_client_request().with_context(|| format!("invalid server URL {url}"))?;
     req.headers_mut().insert("authorization", format!("Bearer {token}").parse().context("the token is not a valid header value")?);
     req.headers_mut().insert(version::HEADER, version::VERSION.parse().expect("version"));
-    let ws = match tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(req)).await {
+    let last_heard = Arc::new(Mutex::new(Instant::now()));
+    let ws = match tokio::time::timeout(CONNECT_TIMEOUT, dial(req, last_heard.clone())).await {
         Err(_) => anyhow::bail!("no answer within {} s", CONNECT_TIMEOUT.as_secs()),
         Ok(Err(WsError::Http(resp))) => {
             let status = resp.status();
@@ -104,7 +154,7 @@ async fn connect(client: &Arc<Client>, url: &str, token: &str) -> Result<()> {
             }
             anyhow::bail!(text)
         }
-        Ok(r) => r?.0,
+        Ok(r) => r?,
     };
     let (mut tx, mut rx) = ws.split();
 
@@ -117,11 +167,9 @@ async fn connect(client: &Arc<Client>, url: &str, token: &str) -> Result<()> {
     let mut welcome = false;
     let (reply_tx, mut replies) = mpsc::unbounded_channel::<(u64, Reply)>();
     let mut ping = tokio::time::interval(PING_EVERY);
-    let mut last_heard = Instant::now();
     loop {
         tokio::select! {
             m = rx.next() => {
-                last_heard = Instant::now();
                 let text = match m {
                     None | Some(Ok(Message::Close(_))) => return Ok(()),
                     Some(Err(e)) => return Err(e.into()),
@@ -165,7 +213,7 @@ async fn connect(client: &Arc<Client>, url: &str, token: &str) -> Result<()> {
                 send(&mut tx, &ClientFrame::Reply { id, reply }).await?;
             }
             _ = ping.tick() => {
-                if last_heard.elapsed() > DEAD_AFTER {
+                if last_heard.lock().unwrap().elapsed() > DEAD_AFTER {
                     anyhow::bail!("the server has been silent for {} s", DEAD_AFTER.as_secs());
                 }
                 tokio::time::timeout(SEND_TIMEOUT, tx.send(Message::Ping(Default::default()))).await.context("send timed out")??;
@@ -174,7 +222,7 @@ async fn connect(client: &Arc<Client>, url: &str, token: &str) -> Result<()> {
     }
 }
 
-type Tx = futures::stream::SplitSink<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, Message>;
+type Tx = futures::stream::SplitSink<Ws, Message>;
 
 async fn send(tx: &mut Tx, frame: &ClientFrame) -> Result<()> {
     let text = serde_json::to_string(frame)?;

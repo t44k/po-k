@@ -13,7 +13,9 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use crate::notify::Notifier;
 use crate::transcript::Events;
+use crate::view::files::{ignore_stray_drops, Picked};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Link {
@@ -133,6 +135,13 @@ impl Live {
     }
 }
 
+/// A message that has not been sent.
+#[derive(Debug, Clone, Default)]
+pub struct Draft {
+    pub text: String,
+    pub files: Vec<Arc<Picked>>,
+}
+
 #[derive(Clone, Copy)]
 pub struct App {
     pub link: RwSignal<Link>,
@@ -144,8 +153,14 @@ pub struct App {
     pub route: RwSignal<Route>,
     pub log: RwSignal<Log>,
     pub live: RwSignal<Live>,
-    /// Unsent text per session.
-    pub drafts: StoredValue<HashMap<String, String>>,
+    pub drafts: StoredValue<HashMap<String, Draft>>,
+    /// The time, once per second.
+    pub tick: RwSignal<f64>,
+    pub notifier: Notifier,
+    /// Show the background tasks next to the conversation, and this one open
+    /// (if the session has it).
+    pub panel: RwSignal<bool>,
+    pub task: RwSignal<Option<String>>,
     out: StoredValue<Option<mpsc::UnboundedSender<UiRequest>>>,
     waiting: StoredValue<HashMap<u64, oneshot::Sender<Reply>>>,
     next_id: StoredValue<u64>,
@@ -174,6 +189,10 @@ impl App {
             log: RwSignal::default(),
             live: RwSignal::default(),
             drafts: StoredValue::default(),
+            tick: RwSignal::new(now()),
+            notifier: Notifier::new(),
+            panel: RwSignal::new(false),
+            task: RwSignal::new(None),
             out: StoredValue::new(None),
             waiting: StoredValue::default(),
             next_id: StoredValue::new(1),
@@ -193,6 +212,8 @@ impl App {
             }
         });
         window_event_listener(ev::online, move |_| me.reconnect());
+        ignore_stray_drops();
+        set_interval(move || me.tick.set(now()), std::time::Duration::from_secs(1));
 
         Effect::new(move |before: Option<Option<String>>| {
             let sid = match me.route.get() {
@@ -206,6 +227,7 @@ impl App {
                 me.log.set(Log { sid: sid.clone().unwrap_or_default(), ..Default::default() });
                 me.live.set(Live::default());
                 if let Some(sid) = &sid {
+                    me.notifier.close(sid);
                     me.send(UiRequest::Open { sid: sid.clone(), since: None });
                 }
             }
@@ -222,6 +244,46 @@ impl App {
 
     pub fn go(&self, r: Route) {
         let _ = window().location().set_hash(&r.href());
+    }
+
+    /// Show a background task of a session.
+    pub fn open_task(&self, sid: String, task: String) {
+        self.task.set(Some(task));
+        self.panel.set(true);
+        self.go(Route::Session(sid));
+    }
+
+    // ---- notifications ----
+
+    /// Tell about a session that has stopped, unless you are looking at it.
+    fn news(&self, before: Option<&SessionView>, now: &SessionView) {
+        let sid = &now.info.session_id;
+        match before.and_then(|b| now.stopped_since(b)) {
+            Some(why) => {
+                let here = self.route.with_untracked(|r| matches!(r, Route::Session(s) if s == sid));
+                if !(here && document().has_focus().unwrap_or(false)) {
+                    self.notifier.stopped(now, why);
+                }
+            }
+            // Somebody has answered, maybe on another device.
+            None if now.status == Status::Working => self.notifier.close(sid),
+            None => {}
+        }
+    }
+
+    /// A box that stays away takes the work on it along.
+    fn host_gone(self, host: HostView) {
+        spawn_local(async move {
+            TimeoutFuture::new(30_000).await;
+            let name = &host.info.host;
+            let still = self.hosts.with_untracked(|h| h.get(name).is_some_and(|h| !h.connected && h.last_seen_at == host.last_seen_at));
+            let working: Vec<String> = self.sessions.with_untracked(|s| {
+                s.values().filter(|s| s.host == *name && s.status == Status::Working).map(|s| s.info.name.clone()).collect()
+            });
+            if still && !working.is_empty() && self.link.get_untracked() == Link::Live {
+                self.notifier.host_gone(name, &working);
+            }
+        });
     }
 
     // ---- asking the server ----
@@ -385,6 +447,8 @@ impl App {
             return;
         }
         self.version.set(version);
+        // What happened while the connection was down.
+        self.sessions.with_untracked(|old| sessions.iter().for_each(|s| self.news(old.get(&s.info.session_id), s)));
         self.hosts.set(hosts.into_iter().map(|h| (h.info.host.clone(), h)).collect());
         self.sessions.set(sessions.into_iter().map(|s| (s.info.session_id.clone(), s)).collect());
         let (sid, since) = self.log.with_untracked(|l| (l.sid.clone(), l.events.keys().last().copied().filter(|_| l.loaded)));
@@ -400,15 +464,26 @@ impl App {
     fn frame(&self, f: UiFrame) {
         let on_screen = |sid: &str| self.log.with_untracked(|l| l.sid == sid);
         match f {
-            UiFrame::Host { host } => self.hosts.update(|h| {
-                h.insert(host.info.host.clone(), *host);
-            }),
+            UiFrame::Host { host } => {
+                let name = host.info.host.clone();
+                if host.connected {
+                    self.notifier.close(&format!("box {name}"));
+                } else if self.hosts.with_untracked(|h| h.get(&name).is_some_and(|h| h.connected)) {
+                    self.host_gone((*host).clone());
+                }
+                self.hosts.update(|h| {
+                    h.insert(name, *host);
+                });
+            }
             UiFrame::HostRemoved { host } => self.hosts.update(|h| {
                 h.remove(&host);
             }),
-            UiFrame::Session { session } => self.sessions.update(|s| {
-                s.insert(session.info.session_id.clone(), *session);
-            }),
+            UiFrame::Session { session } => {
+                self.sessions.with_untracked(|s| self.news(s.get(&session.info.session_id), &session));
+                self.sessions.update(|s| {
+                    s.insert(session.info.session_id.clone(), *session);
+                });
+            }
             UiFrame::SessionRemoved { sid } => {
                 self.sessions.update(|s| {
                     s.remove(&sid);

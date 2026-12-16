@@ -644,3 +644,126 @@ async fn a_renamed_box_keeps_its_sessions() {
     assert_eq!(w.ask(&sid, "recall").await, "walnut");
     assert_gapless(&w.events(&sid).await);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_reach_claude_and_the_box() {
+    use base64::Engine;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let png = b"\x89PNG\r\n\x1a\nrest";
+    let w = World::new().await;
+    let body = json!({ "cwd": w.cwd(), "model": "haiku", "prompt": "see", "files": [{ "filename": "image.png", "content_base64": b64(png) }] });
+    let (s, v) = w.call("POST", "/hosts/box/sessions", body).await;
+    assert_eq!(s, 201, "{v}");
+    let sid = v["session_id"].as_str().unwrap().to_string();
+    w.wait(&sid, v["cursor"].as_i64().unwrap(), "idle").await;
+    let said = w.last(&sid, "stop").await["last_assistant_message"].as_str().unwrap().to_string();
+    let inbox = format!("{}/.po-k-inbox", w.cwd());
+    assert_eq!(said, format!("image/png | see | Attached files, saved on this machine:\n- {inbox}/image.png"));
+    assert_eq!(std::fs::read(format!("{inbox}/image.png")).unwrap(), png);
+
+    // The log says which files, not what is in them.
+    let p = w.last(&sid, "user_prompt").await;
+    assert_eq!((p["text"].as_str(), p["files"][0]["name"].as_str(), p["files"][0]["image"].as_bool()), (Some("see"), Some("image.png"), Some(true)));
+    assert!(!json!(w.events(&sid).await).to_string().contains(&b64(png)));
+
+    // A large one, above the 2 MB axum allows by default and the 16 MB a
+    // WebSocket frame may have by default. And no words at all.
+    let big = vec![b'x'; 15 * 1024 * 1024];
+    let path = format!("/sessions/{sid}/messages");
+    let (s, v) = w.call("POST", &path, json!({ "files": [{ "filename": "big.txt", "content_base64": b64(&big) }] })).await;
+    assert_eq!((s, v["files"][0].as_str()), (200, Some(format!("{inbox}/big.txt").as_str())), "{v}");
+    w.wait(&sid, v["cursor"].as_i64().unwrap(), "idle").await;
+    assert_eq!(std::fs::metadata(format!("{inbox}/big.txt")).unwrap().len(), big.len() as u64);
+
+    for (files, want) in [
+        (json!([{ "filename": "../x", "content_base64": "aGk=" }]), 400),
+        (json!([{ "filename": "x", "content_base64": "%" }]), 400),
+        (json!([{ "filename": "x" }]), 400),
+        (json!([]), 400),
+        (json!([{ "filename": "a", "content_base64": b64(&vec![0; 11 << 20]) }, { "filename": "b", "content_base64": b64(&vec![0; 10 << 20]) }]), 413),
+    ] {
+        let (s, v) = w.call("POST", &path, json!({ "files": files })).await;
+        // Too much for the box's check, or already for the server's.
+        assert!(s == want || want == 413 && s == 400 && v["error"].as_str().unwrap().contains("limit"), "{s} {v}");
+    }
+
+    // While a question is open, the message is its answer and names the file.
+    let cursor = w.send(&sid, "question").await;
+    w.wait(&sid, cursor, "awaiting_input").await;
+    let (_, v) = w.call("POST", &path, json!({ "text": "this one", "files": [{ "filename": "tea.txt", "content_base64": "aGk=" }] })).await;
+    w.wait(&sid, v["cursor"].as_i64().unwrap(), "idle").await;
+    let said = w.last(&sid, "stop").await["last_assistant_message"].as_str().unwrap().to_string();
+    assert!(said.starts_with("picked this one\n\nAttached files") && said.ends_with("/tea.txt"), "{said}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn background_tasks_can_be_watched() {
+    let w = World::new().await;
+    let sid = w.create(json!({})).await;
+    assert_eq!(w.ask(&sid, "task 1500").await, "started");
+    let path = format!("/sessions/{sid}");
+    let task = w.get(&path).await["tasks"][0].clone();
+    assert_eq!((task["state"].as_str(), task["description"].as_str(), task["kind"].as_str()), (Some("running"), Some("count"), Some("local_bash")), "{task}");
+    let output = format!("{path}/tasks/{}", task["id"].as_str().unwrap());
+
+    // While it runs, and from where the last look ended.
+    let first = eventually("some output", || async { Some(w.get(&output).await).filter(|p| p["text"] != "") }).await;
+    assert!(first["text"].as_str().unwrap().starts_with("line 1\n"));
+    assert_eq!(first["task"]["state"], "running");
+    let mut text = first["text"].as_str().unwrap().to_string();
+    let mut from = first["to"].as_u64().unwrap();
+    eventually("the end", || async { (w.get(&path).await["tasks"][0]["state"] == "completed").then_some(()) }).await;
+    loop {
+        let p = w.get(&format!("{output}?from={from}")).await;
+        text += p["text"].as_str().unwrap();
+        from = p["to"].as_u64().unwrap();
+        if p["more"] == false {
+            break;
+        }
+    }
+    assert_eq!(text, (1..=30).map(|i| format!("line {i}\n")).collect::<String>());
+    assert_eq!(w.get(&path).await["tasks"][0]["summary"], "counted");
+    assert_eq!(w.call("GET", &format!("{path}/tasks/nope"), Value::Null).await.0, 404);
+    assert_eq!(w.call("GET", &format!("{output}?from=x"), Value::Null).await.0, 400);
+
+    // A task ends with its process, and stays visible after a restart.
+    w.ask(&sid, "task 60000").await;
+    let w = w.restart_box().await;
+    let tasks = eventually("the stopped task", || async { Some(w.get(&path).await["tasks"].clone()).filter(|t| t[1]["state"] == "stopped") }).await;
+    assert_eq!(tasks[0]["state"], "completed");
+    assert!(w.get(&format!("{path}/tasks/{}", tasks[1]["id"].as_str().unwrap())).await["text"].as_str().unwrap().contains("line 1"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_says_since_when_and_why() {
+    let w = World::new().await;
+    let sid = w.create(json!({})).await;
+    let view = || async { w.get(&format!("/sessions/{sid}")).await };
+    assert_eq!(view().await["stopped"], Value::Null, "nothing happened yet");
+    w.send(&sid, "sleep 60000").await;
+    let v = eventually("work", || async { Some(view().await).filter(|v| v["status"] == "working") }).await;
+    assert!(v["since"].as_str().unwrap() >= v["started_at"].as_str().unwrap());
+    assert_eq!(v["stopped"], Value::Null);
+    let cursor = view().await["boundary_cursor"].as_i64().unwrap();
+    w.call("POST", &format!("/sessions/{sid}/interrupt"), json!({})).await;
+    w.wait(&sid, cursor, "idle").await;
+    assert_eq!(view().await["stopped"]["reason"], "interrupted");
+    for (prompt, status, reason, text) in [
+        ("echo all good", "idle", "finished", "all good"),
+        ("fail", "idle", "failed", "API Error: 529 Overloaded"),
+        ("question", "awaiting_input", "question", "Tea or coffee?"),
+        ("crash", "awaiting_input", "cut_off", "fake-claude: crashed on request"),
+    ] {
+        let cursor = w.send(&sid, prompt).await;
+        w.wait(&sid, cursor, status).await;
+        let s = view().await["stopped"].clone();
+        assert_eq!(s["reason"], reason, "{s}");
+        assert!(s["text"].as_str().unwrap().contains(text), "{s}");
+        if reason == "question" {
+            let cursor = w.send(&sid, "tea").await;
+            w.wait(&sid, cursor, "idle").await;
+        }
+    }
+    w.call("DELETE", &format!("/sessions/{sid}"), Value::Null).await;
+    assert_eq!(view().await["stopped"]["reason"], "ended");
+}

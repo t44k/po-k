@@ -7,9 +7,11 @@ use pok_proto::{Command, SessionView, Status, PERMISSION_MODES};
 use wasm_bindgen::JsCast;
 
 use super::cards::Card;
+use super::files::{AttachButton, Chips, DropArea, Files};
+use super::tasks::Tasks;
 use super::transcript::Transcript;
-use super::{run, status_word, Problem};
-use crate::app::{app, Link, Route};
+use super::{run, Problem, StatusLabel};
+use crate::app::{app, Draft, Link, Route};
 use crate::transcript::{autopilot_rounds, build, mode_name, open_requests};
 use crate::util::{confirm, copy, dollars, shell_quote, short_path};
 
@@ -40,30 +42,38 @@ fn Open(session: Memo<Option<SessionView>>) -> impl IntoView {
     let sid = StoredValue::new(session.with_untracked(|s| s.as_ref().map(|s| s.info.session_id.clone())).unwrap_or_default());
     let host = Memo::new(move |_| session.with(|s| s.as_ref().map(|s| s.host.clone())).unwrap_or_default());
     let status = Memo::new(move |_| session.with(|s| s.as_ref().map(|s| s.status)));
+    let since = Memo::new(move |_| session.with(|s| s.as_ref().and_then(|s| s.since.clone())));
     let cwd = Memo::new(move |_| session.with(|s| s.as_ref().map(|s| s.info.cwd.clone())).unwrap_or_default());
+    let files = Files::new(app.drafts.with_value(|d| d.get(&sid.get_value()).map(|d| d.files.clone())).unwrap_or_default());
     let online = Memo::new(move |_| app.link.get() == Link::Live && app.hosts.with(|h| h.get(&host.get()).is_some_and(|h| h.connected)));
     let items = Memo::new(move |_| app.log.with(|l| build(&l.events)));
     let open = Memo::new(move |_| items.with(|i| open_requests(i)));
     // Only a change of kind replaces the message field; it must survive every
     // "working" and "ready" while somebody types.
     let ended = Memo::new(move |_| status.get() == Some(Status::Ended));
+    let asking = Memo::new(move |_| open.with(|o| o.iter().any(|i| i.ev.kind == pok_proto::kinds::USER_QUESTION)));
     view! {
         <div class="session">
             <Header session online />
-            <Transcript items status cwd />
-            <div class="dock">
-                <Show when=move || online.get()>
-                    <For each=move || open.get() key=|i| i.seq let:item>
-                        <Card host=host.get_untracked() sid=sid.get_value() item />
-                    </For>
-                </Show>
-                {move || match (ended.get(), online.get()) {
-                    (true, _) => view! { <Ended session /> }.into_any(),
-                    (_, false) => view! {
-                        <p class="offline">{host.get()}" is not connected. You can read along; the session goes on when the box is back."</p>
-                    }.into_any(),
-                    _ => view! { <Composer sid=sid.get_value() host status asking=Memo::new(move |_| open.with(|o| o.iter().any(|i| i.ev.kind == pok_proto::kinds::USER_QUESTION))) /> }.into_any(),
-                }}
+            <div class="beside">
+                <DropArea files class="talk">
+                    <Transcript items status since cwd />
+                    <div class="dock">
+                        <Show when=move || online.get()>
+                            <For each=move || open.get() key=|i| i.seq let:item>
+                                <Card host=host.get_untracked() sid=sid.get_value() item />
+                            </For>
+                        </Show>
+                        {move || match (ended.get(), online.get()) {
+                            (true, _) => view! { <Ended session /> }.into_any(),
+                            (_, false) => view! {
+                                <p class="offline">{host.get()}" is not connected. You can read along; the session goes on when the box is back."</p>
+                            }.into_any(),
+                            _ => view! { <Composer sid=sid.get_value() host status files asking /> }.into_any(),
+                        }}
+                    </div>
+                </DropArea>
+                <Show when=move || app.panel.get()><Tasks session /></Show>
             </div>
         </div>
     }
@@ -80,7 +90,8 @@ fn Header(session: Memo<Option<SessionView>>, online: Memo<bool>) -> impl IntoVi
     let sid = part(session, |s| s.info.session_id.clone());
     let host = part(session, |s| s.host.clone());
     let name = part(session, |s| s.info.name.clone());
-    let status = part(session, |s| Some(s.status));
+    let status = part(session, |s| Some((s.status, s.since.clone())));
+    let tasks = part(session, |s| (s.info.running_tasks(), s.info.tasks.len()));
     let live = part(session, |s| s.status != Status::Ended);
     let model = part(session, |s| s.info.model.clone());
     let mode = part(session, |s| s.info.permission_mode.clone());
@@ -105,7 +116,7 @@ fn Header(session: Memo<Option<SessionView>>, online: Memo<bool>) -> impl IntoVi
         <header class="session-head">
             <div class="title">
                 <h1>{name}</h1>
-                {move || status.get().map(|s| view! { <span class=format!("status {}", s.as_str())>{status_word(s)}</span> })}
+                {move || status.get().map(|(status, since)| view! { <StatusLabel status since /> })}
                 <p class="where">
                     <a href=move || Route::Host(host.get()).href()>{host}</a><span class="path" title=cwd><bdi>{place}</bdi></span>
                 </p>
@@ -122,6 +133,12 @@ fn Header(session: Memo<Option<SessionView>>, online: Memo<bool>) -> impl IntoVi
                 } else {
                     view! { <span class="quiet">{model}</span> }.into_any()
                 }}
+                <Show when=move || tasks.with(|(_, all)| *all > 0)>
+                    <button title="What runs in the background" aria-pressed=move || if app.panel.get() { "true" } else { "false" } on:click=move |_| app.panel.update(|p| *p = !*p)>
+                        "Tasks"
+                        {move || tasks.with(|(n, _)| (*n > 0).then(|| view! { <span class="count running">{*n}" running"</span> }))}
+                    </button>
+                </Show>
                 <span class="cost" title="Claude Code's own estimate. With a subscription this is not a bill.">{cost}</span>
                 {move || live.get().then(|| view! {
                     <button disabled=move || !online.get() on:click=clear>"Clear"</button>
@@ -174,37 +191,62 @@ fn ModeSelect(sid: String, host: String, current: String, online: Memo<bool>) ->
 }
 
 #[component]
-fn Composer(sid: String, host: Memo<String>, status: Memo<Option<Status>>, asking: Memo<bool>) -> impl IntoView {
+fn Composer(sid: String, host: Memo<String>, status: Memo<Option<Status>>, files: Files, asking: Memo<bool>) -> impl IntoView {
     let app = app();
     let Problem(problem) = expect_context();
     let id = StoredValue::new(sid);
-    let text = RwSignal::new(app.drafts.with_value(|d| d.get(&id.get_value()).cloned()).unwrap_or_default());
+    let text = RwSignal::new(app.drafts.with_value(|d| d.get(&id.get_value()).map(|d| d.text.clone())).unwrap_or_default());
     let sending = RwSignal::new(false);
     let field = NodeRef::<Textarea>::new();
 
     Effect::new(move |_| {
-        text.with(|t| app.drafts.update_value(|d| {
-            d.insert(id.get_value(), t.clone());
-        }));
-        // Grow with the text.
-        if let Some(f) = field.get() {
-            let style = web_sys::HtmlElement::style(&f);
-            let _ = style.set_property("height", "auto");
-            let _ = style.set_property("height", &format!("{}px", f.scroll_height() + 2));
+        let draft = Draft { text: text.get(), files: files.list.get() };
+        app.drafts.update_value(|d| {
+            d.insert(id.get_value(), draft);
+        });
+    });
+    Effect::new(move |_| {
+        text.track();
+        // Be as tall as the text, once the field has it.
+        if field.get().is_some() {
+            request_animation_frame(move || {
+                let Some(f) = field.try_get_untracked().flatten() else { return };
+                let style = web_sys::HtmlElement::style(&f);
+                let _ = style.set_property("height", "auto");
+                let _ = style.set_property("height", &format!("{}px", f.scroll_height() + 2));
+            });
         }
     });
+    let ready = Memo::new(move |_| !sending.get() && !files.reading() && (text.with(|t| !t.trim().is_empty()) || !files.is_empty()));
     let send = move || {
-        let t = text.get_untracked();
-        if t.trim().is_empty() || sending.get_untracked() {
+        if !ready.get_untracked() {
             return;
         }
         sending.set(true);
+        let t = text.get_untracked();
+        let attached = files.list.get_untracked();
         text.set(String::new());
+        files.list.set(Vec::new());
+        let sid = id.get_value();
         spawn_local(async move {
-            if let Err(e) = app.command(&host.get_untracked(), Command::Send { sid: id.get_value(), text: t.clone() }).await {
+            let command = Command::Send { sid: sid.clone(), text: t.clone(), files: Files::attachments(&attached) };
+            if let Err(e) = app.command(&host.get_untracked(), command).await {
                 problem.set(Some(e));
-                // Give the text back, unless something new is being written.
-                let _ = text.try_update(|now| if now.is_empty() { *now = t });
+                // Give it back, in front of what has been added meanwhile
+                // (whose ids are higher).
+                let shown = files.list.try_update(|l| drop(l.splice(0..0, attached.iter().cloned()))).is_some();
+                if shown {
+                    text.update(|now| if now.is_empty() { *now = t });
+                } else {
+                    // Another session is on screen by now.
+                    app.drafts.update_value(|d| {
+                        let d = d.entry(sid).or_default();
+                        d.files.splice(0..0, attached);
+                        if d.text.is_empty() {
+                            d.text = t;
+                        }
+                    });
+                }
             }
             let _ = sending.try_set(false);
         });
@@ -219,17 +261,19 @@ fn Composer(sid: String, host: Memo<String>, status: Memo<Option<Status>>, askin
     let busy = move || status.get() == Some(Status::Working) || status.get() == Some(Status::AwaitingInput);
     let hint = move || match (asking.get(), status.get()) {
         (true, _) => "Answer in your own words",
-        (_, Some(Status::Working)) => "Add something; Claude reads it at the next step",
+        (_, Some(Status::Working)) => "Add something for the next step",
         _ => "Message Claude",
     };
     view! {
         <form class="composer" on:submit=move |e| { e.prevent_default(); send(); }>
-            <textarea node_ref=field rows="1" aria-label="Message" placeholder=hint bind:value=text on:keydown=on_key></textarea>
+            <Chips files />
+            <textarea node_ref=field rows="1" aria-label="Message" placeholder=hint bind:value=text on:keydown=on_key on:paste=move |e| files.on_paste(e)></textarea>
             <div class="actions">
+                <AttachButton files />
                 {move || busy().then(|| view! {
                     <button type="button" on:click=move |_| run(host.get_untracked(), Command::Interrupt { sid: id.get_value() })>"Interrupt"</button>
                 })}
-                <button class="primary" disabled=move || sending.get() || text.with(|t| t.trim().is_empty())>"Send"</button>
+                <button class="primary" disabled=move || !ready.get()>{move || if sending.get() { "Sending…" } else { "Send" }}</button>
             </div>
         </form>
     }

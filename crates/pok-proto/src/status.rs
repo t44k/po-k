@@ -99,6 +99,12 @@ impl StatusFold {
         (Status::Idle, self.stop)
     }
 
+    /// Does the event `seq` decide the status, or will it once newer ones are
+    /// out of the way?
+    pub fn may_decide(&self, seq: i64) -> bool {
+        [self.ended, self.attention, self.stop].contains(&Some(seq)) || self.pending.values().any(|s| *s == seq)
+    }
+
     pub fn is_pending(&self, request_id: &str) -> bool {
         self.pending.contains_key(request_id)
     }

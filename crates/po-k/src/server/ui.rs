@@ -18,7 +18,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use futures::{SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
-use pok_proto::{Reply, UiFrame, UiRequest};
+use pok_proto::{Reply, UiFrame, UiRequest, MAX_FRAME_BYTES};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -205,7 +205,7 @@ pub async fn ws(State(state): State<AppState>, headers: HeaderMap, ws: WebSocket
     if !logged_in(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "log in first" }))).into_response();
     }
-    ws.on_upgrade(move |ws| run(state, ws))
+    ws.max_message_size(MAX_FRAME_BYTES).max_frame_size(MAX_FRAME_BYTES).on_upgrade(move |ws| run(state, ws))
 }
 
 async fn run(state: AppState, ws: WebSocket) {

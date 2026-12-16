@@ -132,6 +132,8 @@ pub fn redact(v: &mut Value) {
             for (k, val) in map.iter_mut() {
                 if is_secret_key(k) {
                     *val = Value::String("***".into());
+                } else if let ("content_base64", Value::String(s)) = (k.as_str(), &mut *val) {
+                    *s = format!("<{} characters>", s.len());
                 } else if let ("env" | "headers", Value::Object(inner)) = (k.as_str(), &mut *val) {
                     inner.values_mut().for_each(|v| *v = Value::String("***".into()));
                 } else {
@@ -156,7 +158,8 @@ mod tests {
             "token": "abc",
             "mcp_servers": { "linear": { "env": { "LINEAR_ACCESS_TOKEN": "x", "MODE": "ro" }, "headers": { "Authorization": "Bearer y" } } },
             "webhook": { "url": "http://h", "secret_env": "POK_WEBHOOK_SECRET" },
-            "list": [{ "api_key": "k", "name": "n" }]
+            "list": [{ "api_key": "k", "name": "n" }],
+            "files": [{ "filename": "a.txt", "content_base64": "aGk=" }]
         });
         redact(&mut v);
         assert_eq!(v["cwd"], "/w");
@@ -169,6 +172,7 @@ mod tests {
         assert_eq!(v["webhook"]["secret_env"], "***");
         assert_eq!(v["list"][0]["api_key"], "***");
         assert_eq!(v["list"][0]["name"], "n");
+        assert_eq!(v["files"][0], json!({ "filename": "a.txt", "content_base64": "<4 characters>" }));
     }
 
     #[test]

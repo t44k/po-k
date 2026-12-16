@@ -3,6 +3,8 @@
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
+use crate::Attachment;
+
 #[cfg(feature = "schema")]
 use schemars::JsonSchema;
 
@@ -77,6 +79,9 @@ pub struct CreateRequest {
     /// First prompt, sent as soon as the session is up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// Files that go with the first prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<Attachment>,
 }
 
 impl CreateRequest {

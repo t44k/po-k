@@ -18,4 +18,4 @@ pulldown-cmark = { version = "0.13", default-features = false, features = ["html
 serde_json = { workspace = true }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["Clipboard", "Document", "Element", "CssStyleDeclaration", "Event", "EventTarget", "HtmlDivElement", "HtmlElement", "HtmlSelectElement", "HtmlTextAreaElement", "KeyboardEvent", "Location", "MediaQueryList", "Navigator", "ResizeObserver", "VisibilityState", "Window"] }
+web-sys = { version = "0.3", features = ["Blob", "Clipboard", "ClipboardEvent", "CssStyleDeclaration", "DataTransfer", "Document", "DragEvent", "Element", "Event", "EventTarget", "File", "FileList", "FileReader", "HtmlDivElement", "HtmlElement", "HtmlInputElement", "HtmlSelectElement", "HtmlTextAreaElement", "KeyboardEvent", "Location", "MediaQueryList", "Navigator", "Node", "Notification", "NotificationOptions", "NotificationPermission", "ResizeObserver", "Storage", "VisibilityState", "Window"] }

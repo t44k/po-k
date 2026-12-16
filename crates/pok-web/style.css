@@ -104,21 +104,26 @@ input.mono { font-family: var(--mono) !important; font-size: 0.875rem; }
 .sidebar .add { font-size: 1.25rem; line-height: 1; color: var(--quiet); width: 2rem; height: 2rem; display: grid; place-content: center; }
 .sidebar .none { padding: 0 0.5rem; font-size: var(--small); }
 .row { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 0.5rem; padding: 0.4375rem 0.5rem; border-radius: var(--r); color: inherit; text-decoration: none; }
+.row .below { grid-column: 1 / -1; display: flex; justify-content: space-between; gap: 0.5rem; min-width: 0; }
+.running-tasks { flex: none; font-size: 0.75rem; color: var(--accent); }
 .row:hover { background: var(--sunken); }
 .row[aria-current="page"] { background: var(--panel); box-shadow: inset 0 0 0 1px var(--line); }
 .row .name { font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* Right to left cuts a long path at its start; the end says more. */
-.row .path { grid-column: 1 / -1; direction: rtl; text-align: left; color: var(--quiet); font-size: 0.75rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row .path { min-width: 0; direction: rtl; text-align: left; color: var(--quiet); font-size: 0.75rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .status { font-size: 0.75rem; line-height: 1.5rem; color: var(--quiet); white-space: nowrap; }
+.elapsed { font-variant-numeric: tabular-nums; }
 .status.working { color: var(--accent); }
 .status.awaiting_input, .count { color: var(--wait); background: var(--wait-bg); border-radius: 99px; padding: 0 0.5rem; font-weight: 600; font-size: 0.75rem; }
 .sidebar footer { border-top: 1px solid var(--line); padding: 0.625rem 1rem; display: grid; gap: 0.5rem; font-size: var(--small); }
 .sidebar footer > div { display: flex; justify-content: space-between; }
 
+.count.running { color: var(--accent); background: var(--sunken); }
+
 /* ---- one session ---- */
 .session { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .session-head { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; justify-content: space-between; align-items: center; padding: 0.625rem 1.25rem; border-bottom: 1px solid var(--line); background: var(--panel); }
-.session-head .title { flex: 1 1 18rem; display: grid; grid-template-columns: auto auto 1fr; column-gap: 0.625rem; align-items: baseline; min-width: 0; }
+.session-head .title { flex: 1 1 14rem; display: grid; grid-template-columns: auto auto 1fr; column-gap: 0.625rem; align-items: baseline; min-width: 0; }
 .session-head h1 { font-size: 1.0625rem; overflow-wrap: anywhere; }
 .where { grid-column: 1 / -1; font-size: var(--small); color: var(--quiet); display: flex; gap: 0.5rem; align-items: baseline; min-width: 0; white-space: nowrap; }
 .where .path { direction: rtl; text-align: left; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
@@ -127,6 +132,10 @@ input.mono { font-family: var(--mono) !important; font-size: 0.875rem; }
 .cost { font-variant-numeric: tabular-nums; color: var(--quiet); }
 .rounds { display: flex; align-items: center; gap: 0.5rem; font-size: var(--small); color: var(--quiet); font-variant-numeric: tabular-nums; }
 progress { width: 5rem; accent-color: var(--accent); }
+
+.beside { flex: 1; min-height: 0; display: flex; position: relative; }
+.talk { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.dropping { outline: 2px dashed var(--accent); outline-offset: -6px; }
 
 .transcript-area { position: relative; flex: 1; min-height: 0; }
 .transcript { height: 100%; overflow-y: auto; overflow-anchor: none; padding: 1.25rem clamp(0.75rem, 3vw, 2rem) 2rem; }
@@ -178,6 +187,27 @@ progress { width: 5rem; accent-color: var(--accent); }
 .del { color: var(--del); }
 .inner { margin: 0; gap: 0.5rem; }
 
+/* Background tasks. */
+.tasks { flex: 0 1 27rem; min-width: 0; display: flex; flex-direction: column; border-left: 1px solid var(--line); background: var(--bg); }
+.tasks > header { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; padding: 0.5rem 0.75rem 0.5rem 1rem; }
+.tasks > header button { min-height: 1.875rem; padding: 0.125rem 0.625rem; font-size: var(--small); }
+.task-list { overflow-y: auto; padding: 0 0.5rem 1rem; display: grid; gap: 0.125rem; align-content: start; }
+.task-list > .quiet { padding: 0 0.5rem; }
+.task-list button { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 0.75rem; justify-content: stretch; text-align: left; white-space: normal; border-color: transparent; background: none; padding: 0.4375rem 0.5rem; }
+.task-list button:hover { background: var(--sunken); border-color: transparent; }
+.task-name { grid-column: 1 / -1; font-weight: 550; overflow-wrap: anywhere; }
+.task-list .quiet, .task-state { font-size: 0.75rem; }
+.task-state { color: var(--quiet); font-variant-numeric: tabular-nums; }
+.task-state.running { color: var(--accent); }
+.task-state.failed { color: var(--bad); }
+.task-head { padding: 0 1rem 0.75rem; display: grid; gap: 0.125rem; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.task-head .quiet { font-size: var(--small); }
+.output-area { flex: 1; min-height: 0; overflow: auto; padding: 0.75rem 1rem 1.25rem; display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 0.5rem; background: var(--sunken); }
+.output-area .thread::before { background: var(--silk); }
+.terminal { padding: 0; background: none; border-radius: 0; font-size: 0.8125rem; }
+.terminal:empty { display: none; }
+td .link { text-align: left; white-space: normal; }
+
 /* What Claude writes. */
 .md { overflow-wrap: anywhere; }
 .md > * + * { margin-top: 0.625rem; }
@@ -203,10 +233,23 @@ th { font-weight: 600; color: var(--quiet); }
 
 /* ---- below the conversation ---- */
 .dock { border-top: 1px solid var(--line); background: var(--panel); padding: 0.75rem clamp(0.75rem, 3vw, 2rem); max-height: 65%; overflow-y: auto; display: grid; grid-template-columns: minmax(0, 52rem); justify-content: center; gap: 0.75rem; }
-.composer { display: flex; gap: 0.5rem; align-items: flex-end; }
-.composer textarea { flex: 1; min-width: 0; max-height: 14rem; resize: none; padding: 0.5rem 0.75rem; min-height: 2.5rem; }
+.composer { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: flex-end; }
+.composer textarea { flex: 1 1 12rem; min-width: 0; max-height: 14rem; resize: none; padding: 0.5rem 0.75rem; min-height: 2.5rem; }
 .composer .actions { flex-wrap: nowrap; }
-.composer button { min-height: 2.5rem; }
+.composer .actions button, .composer .attach { min-height: 2.5rem; }
+/* Hidden, but it can have the focus. */
+.attach { position: relative; }
+.attach input { position: absolute; inset: 0; width: 100%; min-height: 0; opacity: 0; cursor: pointer; font-size: 0 !important; }
+.attach:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+.chips { display: flex; flex-wrap: wrap; gap: 0.375rem; min-width: 0; }
+.composer .chips { flex-basis: 100%; max-height: 9rem; overflow-y: auto; }
+.chip { display: flex; align-items: center; gap: 0.5rem; max-width: 100%; min-height: 2rem; padding: 0.125rem 0.625rem; background: var(--sunken); border-radius: var(--r); font-size: var(--small); }
+.chip img { width: 2.5rem; height: 2.5rem; margin: 0.125rem 0 0.125rem -0.375rem; object-fit: cover; border-radius: 4px; background: var(--panel); }
+.chip .quiet { white-space: nowrap; }
+.chip button { min-height: 1.75rem; width: 1.75rem; padding: 0; margin-right: -0.375rem; border-color: transparent; background: none; font-size: 1rem; color: var(--quiet); }
+.chip button:hover { color: var(--ink); }
+.file-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.prompt .said + .chips { margin: 0.375rem 0; }
 .offline { color: var(--quiet); }
 .ended { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.625rem; }
 .copy { display: flex; gap: 0.5rem; align-items: center; }
@@ -238,6 +281,11 @@ details[open] > :not(summary) { margin-top: 0.75rem; }
 .table { overflow-x: auto; }
 .table table { width: 100%; }
 
+/* ---- too narrow for two columns ---- */
+@media (max-width: 1080px) {
+  .tasks { position: absolute; inset: 0 0 0 auto; width: min(30rem, 100%); z-index: 1; box-shadow: -4px 0 18px rgb(0 0 0 / 0.14); }
+}
+
 /* ---- phone ---- */
 @media (max-width: 760px) {
   .shell { grid-template-columns: minmax(0, 1fr); }
@@ -248,7 +296,7 @@ details[open] > :not(summary) { margin-top: 0.75rem; }
   .session-head { padding: 0.5rem 0.75rem; }
   .controls select { max-width: 9.5rem; }
   input, textarea, select { font-size: 1rem !important; } /* iOS zooms in on smaller ones */
-  .deny, .composer { flex-wrap: wrap; }
+  .deny { flex-wrap: wrap; }
   .composer textarea { flex-basis: 100%; }
   .thread { padding-left: 1.25rem; }
   .thread::before { left: 0.25rem; }

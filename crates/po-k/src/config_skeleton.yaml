@@ -10,9 +10,14 @@ auth:
   # One token for the whole fleet: server, clients, agents, dashboard login.
   bearer_token_file: ~/.config/po-k/auth.token
 
-# Only for `po-k serve`. Override: POK_BIND / --bind.
+# Only for `po-k serve`. Overrides: POK_BIND / --bind,
+# POK_NOTIFY_URL / --notify-url.
 server:
   bind: 0.0.0.0:13658
+  # Send a push notification whenever a session stops: the address of an ntfy
+  # topic, e.g. https://ntfy.sh/<a name nobody can guess> or
+  # https://user:password@ntfy.example.com/claude
+  notify_url: ""
 
 # Only for the client (`po-k`). Overrides: POK_SERVER / --server,
 # POK_NAME / --name, POK_CLAUDE / --claude.

@@ -2,7 +2,7 @@
 //! `<state>/sessions/<sid>/session.json`.
 
 use anyhow::{Context, Result};
-use pok_proto::{CreateRequest, McpServer, SessionInfo};
+use pok_proto::{CreateRequest, McpServer, SessionInfo, Task};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -30,6 +30,8 @@ pub struct SessionSpec {
     pub pid: Option<u32>,
     #[serde(default)]
     pub autopilot: Option<AutopilotRun>,
+    #[serde(default)]
+    pub tasks: Vec<Task>,
 }
 
 impl SessionSpec {
@@ -45,6 +47,7 @@ impl SessionSpec {
             ended_at: None,
             has_transcript: false,
             pid: None,
+            tasks: Vec::new(),
         }
     }
 
@@ -77,6 +80,7 @@ impl SessionSpec {
             running: self.pid.is_some(),
             pid: self.pid,
             last_seq,
+            tasks: self.tasks.clone(),
         }
     }
 

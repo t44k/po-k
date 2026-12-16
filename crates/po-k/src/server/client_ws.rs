@@ -5,7 +5,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::response::Response;
 use futures::{SinkExt, StreamExt};
-use pok_proto::{ClientFrame, ServerFrame, PROTO_VERSION};
+use pok_proto::{ClientFrame, ServerFrame, MAX_FRAME_BYTES, PROTO_VERSION};
 use std::time::Duration;
 
 use super::AppState;
@@ -15,11 +15,12 @@ const PING_EVERY: Duration = Duration::from_secs(15);
 /// The client pings too, so this much silence means it is gone.
 const DEAD_AFTER: Duration = Duration::from_secs(45);
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
-/// Largest message a client may send; it splits batches at about 1 MiB.
-const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+/// On top of that, time for a large frame (files): slower than this many bytes
+/// per second is not worth waiting for.
+const SLOWEST: u64 = 100 * 1024;
 
 pub async fn handler(State(state): State<AppState>, ws: WebSocketUpgrade) -> Response {
-    ws.max_message_size(MAX_MESSAGE).max_frame_size(MAX_MESSAGE).on_upgrade(move |ws| run(state, ws))
+    ws.max_message_size(MAX_FRAME_BYTES).max_frame_size(MAX_FRAME_BYTES).on_upgrade(move |ws| run(state, ws))
 }
 
 fn text(frame: &ServerFrame) -> Message {
@@ -65,7 +66,11 @@ async fn run(state: AppState, mut ws: WebSocket) {
                 Some(f) = acks.recv() => text(&f),
                 _ = ping.tick() => Message::Ping(Default::default()),
             };
-            match tokio::time::timeout(SEND_TIMEOUT, sink.send(msg)).await {
+            let extra = match &msg {
+                Message::Text(t) => Duration::from_secs(t.len() as u64 / SLOWEST),
+                _ => Duration::ZERO,
+            };
+            match tokio::time::timeout(SEND_TIMEOUT + extra, sink.send(msg)).await {
                 Ok(Ok(())) => {}
                 _ => break,
             }

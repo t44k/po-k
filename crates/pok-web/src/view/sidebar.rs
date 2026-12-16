@@ -2,7 +2,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use pok_proto::{SessionView, Status};
 
-use super::status_word;
+use super::StatusLabel;
 use crate::app::{app, Route};
 use crate::util::short_path;
 
@@ -49,6 +49,7 @@ pub fn Sidebar() -> impl IntoView {
                 </For>
             </div>
             <footer>
+                <Notify />
                 <Show when=move || any_ended.get()>
                     <label class="check"><input type="checkbox" bind:checked=show_ended />"Show ended sessions"</label>
                 </Show>
@@ -58,6 +59,31 @@ pub fn Sidebar() -> impl IntoView {
                 </div>
             </footer>
         </nav>
+    }
+}
+
+/// Switches notifications on and off for this browser.
+#[component]
+fn Notify() -> impl IntoView {
+    let notifier = app().notifier;
+    let why_not = RwSignal::new(None::<String>);
+    let flip = move |e: leptos::ev::Event| {
+        why_not.set(None);
+        if !event_target_checked(&e) {
+            notifier.switch_off();
+            return;
+        }
+        spawn_local(async move {
+            if let Err(e) = notifier.switch_on().await {
+                why_not.set(Some(e));
+                // The box shows what the signal says, so make it say it again.
+                notifier.on.set(false);
+            }
+        });
+    };
+    view! {
+        <label class="check"><input type="checkbox" prop:checked=move || notifier.on.get() on:change=flip />"Notify me when a session stops"</label>
+        {move || why_not.get().map(|w| view! { <p class="hint" role="alert">{w}</p> })}
     }
 }
 
@@ -109,8 +135,15 @@ fn Row(sid: String) -> impl IntoView {
             <a class="row" href=Route::Session(sid).href() aria-current=move || current().then_some("page")>
                 {move || s.get().map(|s| view! {
                     <span class="name">{s.info.name.clone()}</span>
-                    <span class=format!("status {}", s.status.as_str())>{status_word(s.status)}</span>
-                    <span class="path"><bdi>{short_path(&s.info.cwd, &home())}</bdi></span>
+                    <StatusLabel status=s.status since=s.since.clone() />
+                    <span class="below">
+                        <span class="path"><bdi>{short_path(&s.info.cwd, &home())}</bdi></span>
+                        {match s.info.running_tasks() {
+                            0 => None,
+                            1 => Some("1 task".to_string()),
+                            n => Some(format!("{n} tasks")),
+                        }.map(|t| view! { <span class="running-tasks" title="Running in the background">{t}</span> })}
+                    </span>
                 })}
             </a>
         </li>

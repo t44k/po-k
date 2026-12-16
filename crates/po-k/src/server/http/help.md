@@ -30,7 +30,7 @@ defaults).
 ## Public
 
 ### `GET /health`
-`{"ok": true, "version": "0.14.0", "sessions": 2, "hosts": 3, "watches": 1}`
+`{"ok": true, "version": "0.15.0", "sessions": 2, "hosts": 3, "watches": 1}`
 
 ### `GET /help`
 This document (`text/plain`). With `Accept: application/json`:
@@ -90,6 +90,7 @@ request carries everything, and only `cwd` is required.
   "effort": "xhigh",                            // default xhigh
   "permission_mode": "bypassPermissions",       // default; see /docs defaults.permission_modes
   "prompt": "Review the auth module.",          // first prompt, sent right away
+  "files": [{"filename": "shot.png", "content_base64": "..."}],  // go with it, see POST /messages
   "plugins": ["/opt/plugins/review", "https://host/x.zip"],
   "mcp_servers": {
     "linear": {"command": "node", "args": ["/opt/linear-mcp/index.js"], "env": {"LINEAR_TOKEN": "${LINEAR_TOKEN}"}},
@@ -118,8 +119,15 @@ The session:
 {"host": "jamail-c1", "host_connected": true, "session_id": "<uuid>", "cc_session_id": "<uuid>",
  "name": "api", "cwd": "/workspace", "model": "fable", "effort": "xhigh",
  "permission_mode": "bypassPermissions", "status": "idle", "running": true,
+ "since": "2026-12-16T20:09:01Z", "stopped": {"reason": "finished", "text": "All tests pass."}, "tasks": [],
  "last_seq": 12, "boundary_cursor": 12, "cost_usd": 0.42, "started_at": "...", "ended_at": null, ...}
 ```
+`since` is when the current work began while the status is `working`, otherwise
+when the status last changed. `stopped` says why the session is not working
+(`finished`, `failed`, `interrupted`, `permission`, `question`, `cut_off`,
+`ended`) with one line about it; `null` while it is. `tasks` are its background
+tasks, see `GET /sessions/{id}/tasks/{task_id}`.
+
 `running` says whether a `claude` process is up. A stopped session is not over:
 its next prompt resumes it. `cc_session_id` is Claude Code's own id; to take the
 session over in a terminal, run `claude --resume <cc_session_id>` in its `cwd`.
@@ -149,6 +157,12 @@ resumed first. Sent while Claude works, the prompt is queued and Claude picks it
 up at its next step. Sent while a `user_question` is open, the text is the
 answer to it. `410` when the session has ended.
 
+`"files": [{"filename": "shot.png", "content_base64": "..."}]` sends files along,
+20 MB together (`413` above that); `text` may then be empty. The box saves them
+to `<cwd>/.po-k-inbox/` (a taken name gets a number) and tells Claude the paths,
+which the answer lists as `files`. PNG, JPEG, GIF and WebP images are also shown
+to Claude directly. Events name the files, but never contain them.
+
 ### `POST /sessions/{id}/interrupt`
 Stop the current turn. Ends an autopilot run.
 ### `POST /sessions/{id}/clear`
@@ -159,7 +173,8 @@ Start over with an empty context. The session id stays; `cc_session_id` changes.
 `{"mode": "plan"}`
 ### `POST /sessions/{id}/files`
 `{"filename": "data.txt", "content_base64": "..."}` → written to
-`<cwd>/.po-k-inbox/data.txt`. `filename` must be a bare name.
+`<cwd>/.po-k-inbox/data.txt`, replacing an older one. `filename` must be a bare
+name. Claude is not told; to send a file with a prompt use `files` above.
 
 ### `POST /sessions/{id}/permission_requests/{req_id}`
 Answer what `deciding_event` asks (`req_id` is its `payload.request_id`):
@@ -211,6 +226,19 @@ an empty page. `follow=1` with `offset=-1` waits for NEW rows only. Response
 
 ### `GET /sessions/{id}/events`
 The same for all event kinds: `{"events": [...], "next_cursor"}`.
+
+### `GET /sessions/{id}/tasks/{task_id}`
+Look into a background task while it runs, or afterwards. The session lists them
+as `tasks`: `{id, kind, agent, description, state, started_at, ended_at,
+summary, output_file}`, with `kind` `local_bash` (a command) or `local_agent`,
+and `state` `running`, `completed`, `failed` or `stopped`. All running ones are
+there, and the latest 50 finished ones.
+
+→ `{"task": {...}, "text": "...", "events": [], "from": 0, "to": 812, "more": false}`.
+A command has `text`, what it printed; an agent has `events`, its steps in the
+shape of session events. Without `?from=` you get the latest part; pass `to` as
+the next `from` to go on, at once if `more` is true. `404` unknown task, or its
+output is not known yet; `410` the output has been deleted; `502` box offline.
 
 ### `GET /sessions/{id}/messages/stream`
 ### `GET /sessions/{id}/events/stream`
@@ -272,6 +300,17 @@ Each round's end is an `autopilot_round` event and the session **stays
 a row) followed by one ordinary `stop`, so a watch fires exactly once. Failed
 turns are retried after 1 and 2 minutes. A run survives a restart of the client.
 `status.autopilot` shows the progress.
+
+---
+
+## Notifications for people
+
+The dashboard can show a browser notification whenever a session stops. With
+`server.notify_url` (`--notify-url`, `POK_NOTIFY_URL`) the server also posts to
+an [ntfy](https://ntfy.sh) topic, e.g. for a phone: the title says which session
+stopped and why, the body on which box. Nothing that Claude or you wrote is in
+it. A box that stays away for 30 s while its sessions were working is reported
+too. Agents should use watches instead.
 
 ---
 
@@ -355,7 +394,7 @@ Every event is `{seq, ts, kind, ...payload}`.
 |---|---|
 | `cc_started` | the session exists, with its settings |
 | `cc_init` | Claude Code's own report: model, tools, MCP servers, plugins, `api_key_source` |
-| `prompt_queued` | a prompt was handed to Claude Code (`source: autopilot` when po-k sent it) |
+| `prompt_queued` | a prompt was handed to Claude Code (`source: autopilot` when po-k sent it; `files` that went with it: `[{name, path, bytes, image}]`) |
 | `user_prompt` | Claude picked the prompt up |
 | `turn_start` | Claude started a turn by itself, because a background task finished (`reason`) |
 | `assistant_message`, `thinking` | what Claude wrote |

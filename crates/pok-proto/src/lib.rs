@@ -17,10 +17,12 @@ use std::collections::BTreeMap;
 mod create;
 pub mod kinds;
 mod status;
+mod stopped;
 
 pub use create::{slugify, AutopilotConfig, CreateRequest, McpServer, DEFAULT_CONTINUE_PROMPT};
 pub use create::{DEFAULT_EFFORT, DEFAULT_MODEL, DEFAULT_PERMISSION_MODE, EFFORTS, PERMISSION_MODES};
 pub use status::{Status, StatusFold};
+pub use stopped::{one_line, Reason, Stopped};
 
 /// Bumped whenever a frame changes incompatibly. A client with another number
 /// is refused at connection time.
@@ -29,6 +31,10 @@ pub const PROTO_VERSION: u32 = 1;
 pub const CLIENT_WS_PATH: &str = "/client";
 /// Path of the dashboard WebSocket on the server.
 pub const UI_WS_PATH: &str = "/ui/ws";
+/// Files of one message may have this many bytes together.
+pub const MAX_FILES_BYTES: usize = 20 * 1024 * 1024;
+/// Largest frame on any of the WebSockets: the files above as base64, and room.
+pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 /// One entry of a session's ordered event log. `seq` starts at 1 and is
 /// assigned by the client that runs the session.
@@ -39,6 +45,74 @@ pub struct Event {
     pub kind: String,
     #[serde(default)]
     pub payload: Value,
+}
+
+/// A file that goes with a prompt.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Attachment {
+    /// Bare file name (no `/` or `\`). Saved to `<cwd>/.po-k-inbox/`, under
+    /// another name if this one is taken.
+    pub filename: String,
+    /// File content, base64. A PNG, JPEG, GIF or WebP is also shown to Claude
+    /// directly; everything else it reads from the box.
+    pub content_base64: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    #[default]
+    Running,
+    Completed,
+    Failed,
+    Stopped,
+}
+
+/// Something Claude Code runs in the background of a session.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Task {
+    pub id: String,
+    /// Claude Code's name for it: `local_bash`, `local_agent`, ...
+    pub kind: String,
+    /// Which agent, if it is one.
+    pub agent: Option<String>,
+    pub description: String,
+    pub state: TaskState,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    /// What Claude Code said when it was over.
+    pub summary: Option<String>,
+    /// Where its output is, on the box.
+    pub output_file: Option<String>,
+}
+
+impl Task {
+    pub fn running(&self) -> bool {
+        self.state == TaskState::Running
+    }
+    pub fn is_agent(&self) -> bool {
+        self.kind.contains("agent")
+    }
+}
+
+/// Answer to [`Command::PeekTask`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Peek {
+    pub task: Task,
+    /// What a command printed.
+    pub text: String,
+    /// What an agent did, in the shape of a session's events.
+    pub events: Vec<Event>,
+    /// This is the output between these two byte positions; pass `to` as the
+    /// next `from` to go on.
+    pub from: u64,
+    pub to: u64,
+    /// More is there already.
+    pub more: bool,
 }
 
 /// Everything about a session that is not in its event log.
@@ -67,6 +141,14 @@ pub struct SessionInfo {
     pub running: bool,
     pub pid: Option<u32>,
     pub last_seq: i64,
+    /// Background tasks, oldest first: all that run, and the latest that did.
+    pub tasks: Vec<Task>,
+}
+
+impl SessionInfo {
+    pub fn running_tasks(&self) -> usize {
+        self.tasks.iter().filter(|t| t.running()).count()
+    }
 }
 
 /// A model the box's Claude Code offers.
@@ -152,13 +234,20 @@ pub struct Answer {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Command {
     Create { request: Box<CreateRequest> },
-    Send { sid: String, text: String },
+    Send {
+        sid: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<Attachment>,
+    },
     Interrupt { sid: String },
     Clear { sid: String },
     SetModel { sid: String, model: String },
     SetPermissionMode { sid: String, mode: String },
     Answer { sid: String, request_id: String, answer: Answer },
     Upload { sid: String, filename: String, content_base64: String },
+    /// Output of a background task. `from: None` = the latest part.
+    PeekTask { sid: String, task_id: String, from: Option<u64> },
     /// Sub-directories of `path`, to pick a working directory.
     ListDir { path: String },
     Delete { sid: String },
@@ -176,6 +265,7 @@ impl Command {
             | Command::SetPermissionMode { sid, .. }
             | Command::Answer { sid, .. }
             | Command::Upload { sid, .. }
+            | Command::PeekTask { sid, .. }
             | Command::Delete { sid } => Some(sid),
         }
     }
@@ -256,6 +346,13 @@ pub enum ServerFrame {
 pub struct SessionView {
     pub host: String,
     pub status: Status,
+    /// While working: when this stretch of work began. Otherwise: since when
+    /// the status is what it is.
+    #[serde(default)]
+    pub since: Option<String>,
+    /// Why it is not working; `None` while it is, and before the first prompt.
+    #[serde(default)]
+    pub stopped: Option<Stopped>,
     /// `seq` of the event that decides `status`; what `/wait?since=` takes.
     pub boundary_cursor: i64,
     /// `last_event_seq`, the tail of the log.
@@ -326,7 +423,7 @@ mod tests {
         assert_eq!(v["type"], "events");
         assert_eq!(serde_json::from_value::<ClientFrame>(v).unwrap(), f);
 
-        let f = ServerFrame::Command { id: 7, command: Command::Send { sid: "s".into(), text: "hi".into() } };
+        let f = ServerFrame::Command { id: 7, command: Command::Send { sid: "s".into(), text: "hi".into(), files: vec![] } };
         let v = serde_json::to_value(&f).unwrap();
         assert_eq!(v, json!({ "type": "command", "id": 7, "command": { "cmd": "send", "sid": "s", "text": "hi" } }));
         assert_eq!(serde_json::from_value::<ServerFrame>(v).unwrap(), f);
@@ -337,6 +434,8 @@ mod tests {
         let v = serde_json::to_value(SessionView {
             host: "box".into(),
             status: Status::Idle,
+            since: None,
+            stopped: None,
             boundary_cursor: 3,
             cursor: 4,
             cost_usd: 0.5,

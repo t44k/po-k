@@ -27,6 +27,30 @@ pub fn duration(ms: f64) -> String {
     }
 }
 
+/// Milliseconds since 1970 of a server timestamp.
+pub fn epoch_ms(ts: &str) -> Option<f64> {
+    Some(js_sys::Date::parse(ts)).filter(|t| !t.is_nan())
+}
+
+/// A running clock: `0:42`, `12:05`, `1:02:33`, `2 d 3 h`.
+pub fn clock(ms: f64) -> String {
+    // The clocks of two machines differ a little; nothing started tomorrow.
+    let s = (ms / 1000.0).max(0.0) as u64;
+    match s {
+        0..=3599 => format!("{}:{:02}", s / 60, s % 60),
+        3600..=86_399 => format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60),
+        _ => format!("{} d {} h", s / 86_400, s / 3600 % 24),
+    }
+}
+
+pub fn size(bytes: usize) -> String {
+    match bytes {
+        0..=1023 => format!("{bytes} B"),
+        1024..=1_048_575 => format!("{} KB", bytes / 1024),
+        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0).replace(".0 ", " "),
+    }
+}
+
 pub fn dollars(usd: f64) -> String {
     if usd > 0.0 && usd < 0.01 {
         "< $0.01".into()
@@ -87,6 +111,8 @@ mod tests {
         assert_eq!(duration(4200.0), "4 s");
         assert_eq!(duration(61_000.0), "1 min 1 s");
         assert_eq!(duration(3_700_000.0), "1 h 1 min");
+        assert_eq!([-900.0, 42_900.0, 725_000.0, 3_753_000.0, 183_600_000.0].map(clock), ["0:00", "0:42", "12:05", "1:02:33", "2 d 3 h"]);
+        assert_eq!([0, 2048, 20 << 20, 1_600_000].map(size), ["0 B", "2 KB", "20 MB", "1.5 MB"]);
         assert_eq!((dollars(0.0).as_str(), dollars(0.004).as_str(), dollars(1.005).as_str()), ("$0.00", "< $0.01", "$1.00"));
         assert_eq!(short_path("/home/me/x", "/home/me"), "~/x");
         assert_eq!(short_path("/home/meme", "/home/me"), "/home/meme");

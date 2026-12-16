@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use crate::config;
 use crate::defaults;
-use crate::server::{db, http, AppState};
+use crate::server::{db, http, notify, AppState};
 
 #[derive(Debug, ClapArgs)]
 pub struct Args {
@@ -16,6 +16,10 @@ pub struct Args {
     /// Bind override, e.g. `127.0.0.1:7071`.
     #[arg(long, env = "POK_BIND")]
     pub bind: Option<String>,
+    /// ntfy topic that gets a notification whenever a session stops, e.g.
+    /// `https://ntfy.sh/<a name nobody can guess>`.
+    #[arg(long, env = "POK_NOTIFY_URL", hide_env_values = true)]
+    pub notify_url: Option<String>,
     /// Bearer token file override.
     #[arg(long, env = "POK_TOKEN_FILE")]
     pub token_file: Option<PathBuf>,
@@ -46,6 +50,9 @@ pub async fn run(args: Args) -> Result<()> {
     if let Some(b) = &args.bind {
         cfg.server.bind = b.clone();
     }
+    if let Some(n) = &args.notify_url {
+        cfg.server.notify_url = n.clone();
+    }
     if let Some(tf) = &args.token_file {
         cfg.auth.bearer_token_file = tf.to_string_lossy().into_owned();
     }
@@ -56,6 +63,9 @@ pub async fn run(args: Args) -> Result<()> {
     let db = db::open(&db_path).await?;
     let state = AppState::new(token, cfg, db).await?;
     state.start_background().await;
+    if !state.config.server.notify_url.trim().is_empty() {
+        notify::spawn(state.fleet.clone(), state.config.server.notify_url.trim())?;
+    }
 
     let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("binding {addr}"))?;
     tracing::info!(%addr, version = crate::version::VERSION, db = %db_path.display(), "po-k serve listening; dashboard at http://<this host>:{}/", addr.port());

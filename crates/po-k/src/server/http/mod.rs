@@ -5,6 +5,7 @@
 //! list lives in [`routes::ROUTES`], which also feeds `GET /docs`, so the two
 //! cannot drift.
 
+use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
@@ -26,6 +27,9 @@ pub mod reqlog;
 pub mod routes;
 pub mod sessions;
 
+/// Largest request body: the files of one message as base64, and room.
+const MAX_BODY: usize = pok_proto::MAX_FILES_BYTES / 3 * 4 + 1024 * 1024;
+
 pub(crate) type Resp = (StatusCode, Json<Value>);
 
 pub(crate) fn adapt(r: Reply) -> Resp {
@@ -43,6 +47,8 @@ pub(crate) fn routes_where(want: fn(&routes::RouteDoc) -> bool) -> Router<AppSta
 pub fn router(state: AppState) -> Router {
     let protected = routes_where(|r| r.auth)
         .route(pok_proto::CLIENT_WS_PATH, get(client_ws::handler))
+        // Files come as base64 inside JSON; axum's default is 2 MB.
+        .layer(DefaultBodyLimit::max(MAX_BODY))
         .route_layer(middleware::from_fn_with_state(state.token.clone(), require_bearer));
     // The dashboard authenticates with its own cookie, see `ui`.
     let dashboard = Router::new()

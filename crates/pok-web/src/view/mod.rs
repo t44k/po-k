@@ -1,11 +1,13 @@
 //! The page.
 
 mod cards;
+pub mod files;
 mod host;
 mod login;
 mod new;
 mod session;
 mod sidebar;
+mod tasks;
 mod transcript;
 
 use leptos::prelude::*;
@@ -13,6 +15,7 @@ use leptos::task::spawn_local;
 use pok_proto::{Command, Status};
 
 use crate::app::{app, App, Link, Route};
+use crate::util::{clock, epoch_ms, when};
 
 /// Something went wrong; shown until dismissed.
 #[derive(Clone, Copy)]
@@ -34,6 +37,29 @@ pub fn status_word(s: Status) -> &'static str {
         Status::AwaitingInput => "needs you",
         Status::Idle => "ready",
         Status::Ended => "ended",
+    }
+}
+
+/// How long something has been going on, ticking.
+#[component]
+pub fn Elapsed(#[prop(into)] since: Signal<Option<String>>) -> impl IntoView {
+    let app = app();
+    let start = Memo::new(move |_| since.with(|s| s.as_deref().and_then(epoch_ms)));
+    view! {
+        <time class="elapsed" title=move || since.with(|s| s.as_deref().map(|s| format!("since {}", when(s))))>
+            {move || start.get().map(|t| clock(app.tick.get() - t))}
+        </time>
+    }
+}
+
+/// `working 0:42`. Only what is going on, or waits for you, has a clock.
+#[component]
+pub fn StatusLabel(status: Status, since: Option<String>) -> impl IntoView {
+    view! {
+        <span class=format!("status {}", status.as_str())>
+            {status_word(status)}
+            {matches!(status, Status::Working | Status::AwaitingInput).then(|| view! { " "<Elapsed since /> })}
+        </span>
     }
 }
 

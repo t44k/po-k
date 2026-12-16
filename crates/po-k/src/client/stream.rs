@@ -19,6 +19,7 @@
 
 use pok_proto::{kinds, Delta};
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 
 /// Strings longer than this are cut before an event is stored.
 const MAX_TEXT: usize = 256 * 1024;
@@ -66,8 +67,11 @@ impl TurnSummary {
 
 #[derive(Debug, Default)]
 pub struct Projector {
-    /// Prompts sent but not picked up yet, in order: (uuid, text, source).
-    queued: Vec<(String, String, Option<String>)>,
+    /// Prompts sent but not picked up yet, in order: the payloads of their
+    /// events, with `uuid` and `text`.
+    queued: Vec<Value>,
+    /// Tasks that are part of the conversation: Claude waits for them.
+    foreground: HashSet<String>,
     /// Has this process ever reported its state? Older builds do not.
     has_state: bool,
     /// Something happened since the last idle.
@@ -82,8 +86,8 @@ pub struct Projector {
 
 impl Projector {
     /// Register a prompt written to stdin.
-    pub fn sent(&mut self, uuid: &str, text: &str, source: Option<&str>) {
-        self.queued.push((uuid.into(), text.into(), source.map(str::to_string)));
+    pub fn sent(&mut self, prompt: Value) {
+        self.queued.push(prompt);
     }
 
     /// Is Claude busy, or about to be?
@@ -93,7 +97,7 @@ impl Projector {
 
     /// Prompts Claude never picked up.
     pub fn undelivered(&self) -> Vec<String> {
-        self.queued.iter().map(|(_, t, _)| t.clone()).collect()
+        self.queued.iter().map(|p| str_at(p, "text").to_string()).collect()
     }
 
     pub fn on_message(&mut self, m: &Value) -> Vec<Out> {
@@ -182,6 +186,16 @@ impl Projector {
                     _ => {}
                 }
             }
+            "task_started" if m["is_backgrounded"] == false => {
+                self.foreground.insert(str_at(m, "task_id").into());
+            }
+            // Something that takes long can be moved to the background.
+            "background_tasks_changed" => {
+                for t in m.get("tasks").and_then(Value::as_array).into_iter().flatten() {
+                    self.foreground.remove(str_at(t, "task_id"));
+                }
+            }
+            "task_notification" if self.foreground.remove(str_at(m, "task_id")) => {}
             "task_notification" => {
                 let summary = m.get("summary").and_then(Value::as_str).map(str::to_string);
                 out.push(Out::Event(
@@ -223,14 +237,9 @@ impl Projector {
     }
 
     fn picked_up(&mut self, uuid: &str, out: &mut Vec<Out>) -> bool {
-        let Some(i) = self.queued.iter().position(|(u, _, _)| u == uuid) else { return false };
-        let (uuid, text, source) = self.queued.remove(i);
+        let Some(i) = self.queued.iter().position(|p| str_at(p, "uuid") == uuid) else { return false };
         self.turn_open = true;
-        let mut p = json!({ "text": text, "uuid": uuid });
-        if let Some(s) = source {
-            p["source"] = json!(s);
-        }
-        out.push(Out::Event(kinds::USER_PROMPT, p));
+        out.push(Out::Event(kinds::USER_PROMPT, self.queued.remove(i)));
         true
     }
 
@@ -447,7 +456,7 @@ mod tests {
             let m = &rec["msg"];
             if rec["dir"] == "in" {
                 if m["type"] == "user" {
-                    p.sent(m["uuid"].as_str().unwrap(), m["message"]["content"].as_str().unwrap(), None);
+                    p.sent(json!({ "uuid": m["uuid"], "text": m["message"]["content"] }));
                 }
                 if m["type"] == "control_response" {
                     p.answered(m["response"]["request_id"].as_str().unwrap());
@@ -518,7 +527,7 @@ mod tests {
         let out = replay("queue");
         let s = shape(&out);
         // "Also say bravo" joined the running turn, between tool and answer.
-        assert_eq!(s[..7], ["cc_init", "user_prompt", "tool_use", "task_notification", "tool_result", "user_prompt", "assistant_message"]);
+        assert_eq!(s[..6], ["cc_init", "user_prompt", "tool_use", "tool_result", "user_prompt", "assistant_message"]);
         assert_eq!(payload(&out, "user_prompt", 1)["text"], "Also say the word bravo.");
         // "charlie" waited for the rivers turn and then ran without an idle in between.
         assert_eq!(s.iter().filter(|k| **k == "<idle>").count(), 1);
@@ -576,13 +585,30 @@ mod tests {
     }
 
     #[test]
+    fn only_background_tasks_are_announced() {
+        let mut p = Projector::default();
+        let mut told = |subtype: &str, mut m: Value| {
+            m["type"] = json!("system");
+            m["subtype"] = json!(subtype);
+            !p.on_message(&m).is_empty()
+        };
+        for id in ["waited", "moved"] {
+            told("task_started", json!({ "task_id": id, "is_backgrounded": false }));
+        }
+        told("background_tasks_changed", json!({ "tasks": [{ "task_id": "moved" }] }));
+        assert!(!told("task_notification", json!({ "task_id": "waited", "status": "completed" })));
+        assert!(told("task_notification", json!({ "task_id": "moved", "status": "completed" })));
+        assert!(told("task_notification", json!({ "task_id": "other", "status": "completed" })));
+    }
+
+    #[test]
     fn a_killed_process_leaves_the_turn_open() {
         let mut p = Projector::default();
         let path = format!("{}/tests/fixtures/stream/resume-1.jsonl", env!("CARGO_MANIFEST_DIR"));
         for line in std::fs::read_to_string(path).unwrap().lines() {
             let rec: Value = serde_json::from_str(line).unwrap();
             if rec["dir"] == "in" {
-                p.sent(rec["msg"]["uuid"].as_str().unwrap(), "x", None);
+                p.sent(json!({ "uuid": rec["msg"]["uuid"], "text": "x" }));
             } else {
                 p.on_message(&rec["msg"]);
             }
@@ -594,8 +620,8 @@ mod tests {
     #[test]
     fn without_state_events_a_result_is_the_boundary() {
         let mut p = Projector::default();
-        p.sent("u1", "a", None);
-        p.sent("u2", "b", Some("autopilot"));
+        p.sent(json!({ "uuid": "u1", "text": "a" }));
+        p.sent(json!({ "uuid": "u2", "text": "b", "source": "autopilot" }));
         let replay = |u: &str| json!({ "type": "user", "isReplay": true, "uuid": u, "message": { "content": "x" } });
         let result = json!({ "type": "result", "subtype": "success", "is_error": false, "result": "ok" });
         assert_eq!(shape(&p.on_message(&replay("u1"))), ["user_prompt"]);
@@ -608,7 +634,7 @@ mod tests {
     #[test]
     fn a_blocked_prompt_is_still_accounted_for() {
         let mut p = Projector::default();
-        p.sent("u1", "a", None);
+        p.sent(json!({ "uuid": "u1", "text": "a" }));
         let out = p.on_message(&json!({ "type": "result", "subtype": "success", "num_turns": 0, "user_message_uuids": ["u1"] }));
         assert_eq!(shape(&out), ["user_prompt", "turn_end", "<idle>"]);
     }
@@ -616,7 +642,7 @@ mod tests {
     #[test]
     fn api_failures_surface_as_errors() {
         let mut p = Projector::default();
-        p.sent("u1", "a", None);
+        p.sent(json!({ "uuid": "u1", "text": "a" }));
         let out = p.on_message(&json!({ "type": "result", "subtype": "success", "is_error": true, "result": "Credit balance is too low", "user_message_uuids": ["u1"] }));
         let Some(Out::Idle(s)) = out.last() else { panic!() };
         assert!(s.is_error);

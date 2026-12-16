@@ -14,6 +14,7 @@ pub mod event_bus;
 pub mod fleet;
 pub mod http;
 pub mod hub;
+pub mod notify;
 pub mod query;
 pub mod ui;
 

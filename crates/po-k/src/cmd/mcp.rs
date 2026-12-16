@@ -137,6 +137,7 @@ impl AgentTools {
         let mut schema = serde_json::to_value(schemars::schema_for!(CreateRequest)).unwrap_or_default();
         if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
             props.insert("host".into(), host_prop());
+            props.insert("files".into(), files_prop());
             props.insert("wake".into(), json!({ "type": "boolean", "description": "Start a watch so a webhook wakes you when the turn finishes / needs input / ends (default true when a webhook is configured). Each wake-up carries a notification_id you must `ack` after acting on it, or it is re-sent." }));
             props.insert("webhook".into(), webhook_prop());
             props.insert("meta".into(), meta_prop());
@@ -148,6 +149,39 @@ impl AgentTools {
         schema.as_object_mut().map(|o| o.remove("$schema"));
         schema
     }
+}
+
+/// The base64 of a file given as `content_base64` or as `file_path`.
+fn file_content(v: &Value) -> Result<String, ToolError> {
+    use base64::Engine;
+    match (opt_s(v, "content_base64"), opt_s(v, "file_path")) {
+        (Some(c), _) => Ok(c),
+        (None, Some(p)) => {
+            let bytes = std::fs::read(&p).map_err(|e| ToolError::InvalidParams(format!("reading {p}: {e}")))?;
+            Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+        }
+        (None, None) => Err(ToolError::InvalidParams("pass content_base64 or file_path".into())),
+    }
+}
+
+/// `files` of a prompt, as the server wants them.
+fn files(args: &Value) -> Result<Option<Value>, ToolError> {
+    let Some(list) = args.get("files").filter(|f| !f.is_null()) else { return Ok(None) };
+    let list = list.as_array().ok_or_else(|| ToolError::InvalidParams("files must be an array".into()))?;
+    let one = |f: &Value| {
+        let name = opt_s(f, "filename").or_else(|| Some(opt_s(f, "file_path")?.rsplit('/').next()?.to_string()));
+        let name = name.ok_or_else(|| ToolError::InvalidParams("a file needs a filename".into()))?;
+        Ok(json!({ "filename": name, "content_base64": file_content(f)? }))
+    };
+    Ok(Some(list.iter().map(one).collect::<Result<_, ToolError>>()?))
+}
+
+fn files_prop() -> Value {
+    json!({ "type": "array", "description": "Files that go with the prompt (20 MB together): saved on the box, and images are shown to Claude directly.", "items": { "type": "object", "properties": {
+        "file_path": { "type": "string", "description": "read on this machine" },
+        "content_base64": { "type": "string", "description": "instead of file_path" },
+        "filename": { "type": "string", "description": "default: the name in file_path" },
+    } } })
 }
 
 const WAIT_TOOL_TIMEOUT: u64 = 660;
@@ -211,13 +245,14 @@ impl McpTools for AgentTools {
             tool("create", "Start a Claude Code session on a box: directory, model, plugins, extra MCP servers, agent, system prompt. `profile` applies a named preset (see `profiles`; `research` = fable at max effort + research method + autopilot). `autopilot` makes po-k send the next round after every turn until the done marker / round / time budget — you are woken once, at the end. Returns the session (and a watch when `wake`). One live session per name; 409 tells you the existing session_id.", self.create_schema()),
             tool("profiles", "List a box's session profiles: named create presets. Built-in `research` runs fable at max effort with the one-variable-at-a-time research method and autopilot (24 rounds / 8 h); pass it as `profile` to `create` together with a task text via `prompt`. Explicit create fields override the preset.", obj(json!({ "host": host_prop() }), &["host"])),
             tool("sessions", "List live sessions, of one box or of all.", obj(json!({ "host": host_prop() }), &[])),
-            tool("prompt", "Send a prompt to a session (a stopped one resumes). While a user_question is open, the text answers it. Returns `cursor`: the boundary cursor to pass to `wait`.", obj(json!({ "host": host_prop(), "session_id": sid_prop(), "text": { "type": "string" } }), &["host", "session_id", "text"])),
+            tool("prompt", "Send a prompt to a session (a stopped one resumes). While a user_question is open, the text answers it. Returns `cursor`: the boundary cursor to pass to `wait`.", obj(json!({ "host": host_prop(), "session_id": sid_prop(), "text": { "type": "string" }, "files": files_prop() }), &["host", "session_id", "text"])),
             tool("status", "Derived status (working | awaiting_input | idle | ended) plus cursor and boundary_cursor.", obj(json!({ "host": host_prop(), "session_id": sid_prop() }), &["host", "session_id"])),
             tool("wait", "Block until the session reaches a turn boundary newer than `since` (default: its current boundary). Returns status; `timed_out: true` means call again. For short tasks only: a wake-up (`wake` on create / `watch`) is durable — if a wait is interrupted the completion is still delivered as a webhook and listed by `notifications`.", obj(json!({ "host": host_prop(), "session_id": sid_prop(), "since": { "type": "integer", "description": "boundary cursor from `prompt`/`status`/a webhook; default: current boundary" }, "timeout": { "type": "integer", "description": "seconds, max 600 (default 120)" } }), &["host", "session_id"])),
             tool("events", "Read session events. Default: the latest 10 (offset=-1). Use `transcript_only` for just prompts/replies/tool calls. Keep `size` small — a full transcript can be huge.", obj(json!({ "host": host_prop(), "session_id": sid_prop(), "offset": { "type": "integer", "description": "-1 = tail (default); or a cursor to page forward from" }, "size": { "type": "integer", "description": "default 10, max 1000" }, "wait": { "type": "integer", "description": "long-poll seconds when empty (default 2)" }, "follow": { "type": "boolean", "description": "with offset=-1: wait for NEW events only" }, "transcript_only": { "type": "boolean" } }), &["host", "session_id"])),
             tool("interrupt", "Interrupt the current turn. Ends an autopilot run.", obj(json!({ "host": host_prop(), "session_id": sid_prop() }), &["host", "session_id"])),
             tool("clear", "Start over with an empty context. The session_id stays.", obj(json!({ "host": host_prop(), "session_id": sid_prop() }), &["host", "session_id"])),
             tool("upload", "Drop a file into the session's <cwd>/.po-k-inbox/. Pass content_base64, or file_path (read on this machine).", obj(json!({ "host": host_prop(), "session_id": sid_prop(), "filename": { "type": "string" }, "content_base64": { "type": "string" }, "file_path": { "type": "string" } }), &["host", "session_id", "filename"])),
+            tool("task_output", "Look into a background task of a session: what a command has printed so far, or the steps of an agent. The session's `tasks` (see `host` and `sessions`) list them. Pass `to` of the answer as the next `from` to go on.", obj(json!({ "host": host_prop(), "session_id": sid_prop(), "task_id": { "type": "string" }, "from": { "type": "integer" } }), &["host", "session_id", "task_id"])),
             tool("cost", "Token and cost totals.", obj(json!({ "host": host_prop(), "session_id": sid_prop() }), &["host", "session_id"])),
             tool("capabilities", "What Claude Code loaded in the session: tools, MCP servers, plugins, agents, skills, settings.", obj(json!({ "host": host_prop(), "session_id": sid_prop() }), &["host", "session_id"])),
             tool("permission", "Allow or deny a permission_request (deciding_event.kind == permission_request, from status or a needs_input wake-up). `remember` also applies the request's `suggestions`, so the same thing is not asked again.", obj(json!({ "host": host_prop(), "session_id": sid_prop(), "request_id": { "type": "string" }, "behavior": { "type": "string", "enum": ["allow", "deny"] }, "message": { "type": "string", "description": "why, shown to Claude when denying" }, "remember": { "type": "boolean" } }), &["host", "session_id", "request_id", "behavior"])),
@@ -267,6 +302,9 @@ impl McpTools for AgentTools {
                     Some(_) => return Err(ToolError::InvalidParams("wake must be a boolean".into())),
                     None => self.default_webhook.is_some() || args.get("webhook").is_some(),
                 };
+                if let Some(f) = files(&args)? {
+                    obj.insert("files".into(), f);
+                }
                 obj.remove("webhook");
                 obj.remove("meta");
                 let ack_timeout = obj.remove("ack_timeout_secs");
@@ -284,7 +322,7 @@ impl McpTools for AgentTools {
                         obj.insert("ack_timeout_secs".into(), t);
                     }
                 }
-                self.post(&format!("/hosts/{host}/sessions"), body, 90).await
+                self.post(&format!("/hosts/{host}/sessions"), body, 200).await
             }
             "sessions" => match opt_s(&args, "host") {
                 Some(h) => self.get(&format!("/hosts/{h}/sessions"), 30).await,
@@ -293,7 +331,11 @@ impl McpTools for AgentTools {
             "profiles" => self.get(&format!("/hosts/{}/profiles", s(&args, "host")?), 30).await,
             "prompt" => {
                 let (h, sid) = (s(&args, "host")?, s(&args, "session_id")?);
-                self.post(&sp(&h, &sid, "/messages"), json!({ "text": s(&args, "text")? }), 180).await
+                let mut body = json!({ "text": s(&args, "text")? });
+                if let Some(f) = files(&args)? {
+                    body["files"] = f;
+                }
+                self.post(&sp(&h, &sid, "/messages"), body, 200).await
             }
             "status" => {
                 let (h, sid) = (s(&args, "host")?, s(&args, "session_id")?);
@@ -329,6 +371,11 @@ impl McpTools for AgentTools {
                 let q = format!("{path}?offset={offset}&size={size}&wait={wait}&follow={}", if follow { 1 } else { 0 });
                 self.get(&sp(&h, &sid, &q), wait + 30).await
             }
+            "task_output" => {
+                let (h, sid, id) = (s(&args, "host")?, s(&args, "session_id")?, s(&args, "task_id")?);
+                let from = args.get("from").and_then(Value::as_u64).map(|f| format!("?from={f}")).unwrap_or_default();
+                self.get(&sp(&h, &sid, &format!("/tasks/{id}{from}")), 40).await
+            }
             "cost" | "capabilities" => {
                 let (h, sid) = (s(&args, "host")?, s(&args, "session_id")?);
                 self.get(&sp(&h, &sid, &format!("/{name}")), 30).await
@@ -360,16 +407,8 @@ impl McpTools for AgentTools {
             "upload" => {
                 let (h, sid) = (s(&args, "host")?, s(&args, "session_id")?);
                 let filename = s(&args, "filename")?;
-                let content = match (opt_s(&args, "content_base64"), opt_s(&args, "file_path")) {
-                    (Some(c), _) => c,
-                    (None, Some(p)) => {
-                        use base64::Engine;
-                        let bytes = std::fs::read(&p).map_err(|e| ToolError::InvalidParams(format!("reading {p}: {e}")))?;
-                        base64::engine::general_purpose::STANDARD.encode(bytes)
-                    }
-                    (None, None) => return Err(ToolError::InvalidParams("pass content_base64 or file_path".into())),
-                };
-                self.post(&sp(&h, &sid, "/files"), json!({ "filename": filename, "content_base64": content }), 60).await
+                let content = file_content(&args)?;
+                self.post(&sp(&h, &sid, "/files"), json!({ "filename": filename, "content_base64": content }), 200).await
             }
             "permission" => {
                 let (h, sid) = (s(&args, "host")?, s(&args, "session_id")?);
@@ -494,7 +533,7 @@ mod tests {
         }
         assert!(props.contains_key("profile") && props.contains_key("autopilot"), "preset fields reach the create tool");
         assert!(!names.contains(&"pane") && !names.contains(&"keys"), "there is no terminal any more");
-        assert_eq!(names.len(), 27);
+        assert_eq!(names.len(), 28);
     }
 
     #[tokio::test]

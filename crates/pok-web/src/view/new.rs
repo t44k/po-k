@@ -6,6 +6,7 @@ use leptos::task::spawn_local;
 use pok_proto::{AutopilotConfig, Command, CreateRequest, DEFAULT_EFFORT, DEFAULT_MODEL, DEFAULT_PERMISSION_MODE, EFFORTS, PERMISSION_MODES};
 use serde_json::Value;
 
+use super::files::{AttachButton, Chips, DropArea, Files};
 use crate::app::{app, Route};
 use crate::transcript::mode_name;
 
@@ -53,6 +54,7 @@ pub fn New(host: Option<String>, cwd: Option<String>) -> impl IntoView {
     let (skills, autopilot) = (RwSignal::new(true), RwSignal::new(false));
     let (rounds, hours) = (RwSignal::new("24".to_string()), RwSignal::new("8".to_string()));
     let next_round = RwSignal::new(NEXT_ROUND.to_string());
+    let files = Files::new(Vec::new());
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
 
@@ -127,6 +129,7 @@ pub fn New(host: Option<String>, cwd: Option<String>) -> impl IntoView {
             profile: optional(&profile.get_untracked()),
             system_prompt: optional(&system_prompt.get_untracked()),
             prompt: optional(&prompt.get_untracked()),
+            files: Files::attachments(&files.list.get_untracked()),
             slash_commands: skills.get_untracked(),
             ..Default::default()
         };
@@ -180,10 +183,12 @@ pub fn New(host: Option<String>, cwd: Option<String>) -> impl IntoView {
                             </For>
                         </div>
                     </div>
-                    <div class="field">
+                    <DropArea files class="field">
                         <label for="prompt">"First message"</label>
-                        <textarea id="prompt" rows="4" placeholder="What should Claude do? You can also send it later." bind:value=prompt></textarea>
-                    </div>
+                        <textarea id="prompt" rows="4" placeholder="What should Claude do? You can also send it later." bind:value=prompt on:paste=move |e| files.on_paste(e)></textarea>
+                        <Chips files />
+                        <div class="actions"><AttachButton files /></div>
+                    </DropArea>
                     <div class="pair">
                         <div class="field">
                             <label for="model">"Model"</label>
@@ -240,7 +245,7 @@ pub fn New(host: Option<String>, cwd: Option<String>) -> impl IntoView {
                         </Show>
                     </details>
                     {move || error.get().map(|e| view! { <p class="error" role="alert">{e}</p> })}
-                    <div class="actions"><button class="primary" disabled=move || busy.get()>{move || if busy.get() { "Starting…" } else { "Start session" }}</button></div>
+                    <div class="actions"><button class="primary" disabled=move || busy.get() || files.reading()>{move || if busy.get() { "Starting…" } else { "Start session" }}</button></div>
                 </form>
             </Show>
         </article>

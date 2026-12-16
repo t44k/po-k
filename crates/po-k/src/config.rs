@@ -58,12 +58,15 @@ pub struct Server {
     /// Address the server listens on. Everything but health, help and docs
     /// needs the token, but outside a private network put TLS in front.
     pub bind: String,
+    /// An ntfy topic that hears about every session that stops. Empty = none.
+    pub notify_url: String,
 }
 
 impl Default for Server {
     fn default() -> Self {
         Self {
             bind: defaults::BIND.to_string(),
+            notify_url: String::new(),
         }
     }
 }

@@ -186,6 +186,8 @@ fn notice(kind: &str, p: &Value) -> Option<(Tone, String)> {
         kinds::INTERRUPTED => (Quiet, "Interrupted".into()),
         kinds::TURN_INTERRUPTED => (Warn, format!("This turn was cut off: {}. Send a message to go on.", or("reason", "Claude Code stopped"))),
         kinds::PERMISSION_DENIED => (Warn, format!("Claude Code refused {}. {}", or("tool", "a tool"), s("message")).trim().to_string()),
+        // Claude Code's own sentence about a command says it all.
+        kinds::TASK_NOTIFICATION if s("summary").starts_with("Background ") => (Quiet, s("summary").into()),
         kinds::TASK_NOTIFICATION => (Quiet, format!("Background task {}: {}", or("status", "finished"), or("summary", "no summary"))),
         kinds::COMPACTED => (Quiet, "Conversation compacted to make room".into()),
         kinds::RATE_LIMIT => match s("status") {

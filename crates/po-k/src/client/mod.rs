@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub mod autopilot;
+pub mod files;
 pub mod link;
 pub mod log;
 pub mod presets;
@@ -20,6 +21,7 @@ pub mod process;
 pub mod session;
 pub mod spec;
 pub mod stream;
+pub mod tasks;
 pub mod uplink;
 
 use session::{Handle, Shared};
@@ -210,7 +212,8 @@ impl Client {
         if let Err(e) = std::fs::create_dir_all(&req.cwd) {
             return Reply::error(400, format!("cwd {:?}: {e}", req.cwd));
         }
-        let prompt = req.prompt.take().filter(|p| !p.trim().is_empty());
+        let prompt = req.prompt.take().unwrap_or_default();
+        let files = std::mem::take(&mut req.files);
         let spec = SessionSpec::new(req);
         let (sid, name) = (spec.session_id.clone(), spec.name.clone());
         let dir = self.opts.state_dir.join("sessions").join(&sid);
@@ -248,8 +251,8 @@ impl Client {
         self.uplink.session(&sid);
         self.uplink.events(&sid);
         let mut cursor = None;
-        if let Some(text) = prompt {
-            let sent = handle.command(Command::Send { sid: sid.clone(), text }).await;
+        if !prompt.trim().is_empty() || !files.is_empty() {
+            let sent = handle.command(Command::Send { sid: sid.clone(), text: prompt, files }).await;
             if !sent.is_ok() {
                 return sent;
             }
@@ -403,7 +406,7 @@ mod tests {
         assert_eq!(b.instance, id);
         b.probe().await;
         assert!(b.info().claude_error.unwrap().contains("/nonexistent"));
-        let r = b.execute(Command::Send { sid: "x".into(), text: "hi".into() }).await;
+        let r = b.execute(Command::Send { sid: "x".into(), text: "hi".into(), files: vec![] }).await;
         assert_eq!(r.status, 404);
         let cwd = d.path().join("work").display().to_string();
         let r = b.execute(Command::Create { request: Box::new(CreateRequest { cwd, ..Default::default() }) }).await;

@@ -63,6 +63,26 @@ To start both at boot: `po-k serve --install-systemd` on the server, and
 `~/.config/po-k/po-k.yaml`. The client's unit keeps the `PATH` of the shell you
 install it from, so that it finds `claude`; install again when that changes.
 
+## The dashboard
+
+- **How long.** Sessions that work, or wait for you, show for how long, in the
+  list and in the session.
+- **Notifications.** Tick "Notify me when a session stops" and your browser tells
+  you when one is done, failed, asks something, was interrupted or cut off, or
+  has ended, unless you are looking at it. Browsers allow this only on `https`
+  and `localhost`, while the page is open. For everything else, such as your
+  phone, let the server send them to an [ntfy](https://ntfy.sh) topic:
+  `po-k serve --notify-url https://ntfy.sh/<a name nobody can guess>`. Those
+  messages contain the name of the session, the box and the reason, but nothing
+  that you or Claude wrote.
+- **Files.** Attach, paste or drop images and other files into a message, 20 MB
+  together. They are saved to `.po-k-inbox/` in the session's directory, which
+  git ignores. Claude sees PNG, JPEG, GIF and WebP images directly and reads the
+  rest from there. po-k does not delete them.
+- **Background tasks.** "Tasks" in a session lists the commands and agents that
+  Claude runs in the background. Open one to follow what a command prints, or
+  what an agent does. The start page lists those that are running anywhere.
+
 ## HTTP
 
 ```sh
@@ -141,6 +161,7 @@ auth:
   bearer_token_file: ~/.config/po-k/auth.token
 server:
   bind: 0.0.0.0:13658
+  notify_url: ""    # an ntfy topic that hears about every session that stops
 client:
   server_url: ws://myserver:13658
   name: ""          # default: the host name
@@ -152,6 +173,7 @@ client:
 | `--config` | `POK_CONFIG` | all | config file |
 | `--token-file`, `--token` | `POK_TOKEN_FILE`, `POK_TOKEN` | all | the fleet token; a given value is written to the file (mode 0600) |
 | `--bind`, `--db` | `POK_BIND`, `POK_DB` | `serve` | address; database (`~/.config/po-k/server.db`) |
+| `--notify-url` | `POK_NOTIFY_URL` | `serve` | ntfy topic for notifications |
 | `--server`, `--name`, `--claude`, `--state-dir` | `POK_SERVER`, `POK_NAME`, `POK_CLAUDE`, `POK_STATE_DIR` | client | see above; session state (`~/.local/state/po-k`) |
 | `--url` | `POK_URL` | `mcp` | the server |
 | `--webhook-url`, `--webhook-secret-env`, `--webhook-secret-file`, `--meta` | `POK_WEBHOOK_URL`, `POK_WEBHOOK_SECRET_ENV`, `POK_WEBHOOK_SECRET_FILE`, `POK_META` | `mcp` | defaults for `create`, `watch`, `connect` |
@@ -169,6 +191,12 @@ message that names both.
 
 `mise run test` runs everything; the tests start no real Claude.
 `crates/po-k/tests/fixtures/stream/` holds recorded `claude -p` traffic.
+
+## Upgrading from 0.14
+
+Replace the binary on the server and on every box, and restart both: they have
+to be the same version. Sessions resume with their next message. An open
+dashboard reloads by itself.
 
 ## Upgrading from 0.13
 

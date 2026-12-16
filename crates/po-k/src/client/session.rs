@@ -5,9 +5,7 @@
 //! lock and events are numbered in the order things happened.
 
 use anyhow::Result;
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine;
-use pok_proto::{kinds, Answer, Command, Reply, SessionInfo};
+use pok_proto::{kinds, Answer, Attachment, Command, Reply, SessionInfo};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -22,6 +20,7 @@ use super::process::{self, FromClaude, Process};
 use super::spec::SessionSpec;
 use super::stream::{Out, Projector, TurnSummary};
 use super::uplink::Uplink;
+use super::{files, tasks};
 use crate::util::now_epoch;
 
 pub type ReplyTx = oneshot::Sender<Reply>;
@@ -199,6 +198,7 @@ impl Actor {
         if let Some(pid) = self.spec.pid.take() {
             process::reap_leftover(pid, &self.spec.cc_session_id).await;
         }
+        tasks::all_stopped(&mut self.spec.tasks);
         let (was_busy, open) = {
             let log = self.shared.log.lock().unwrap();
             (log.status().in_turn(), log.status().open_requests())
@@ -252,6 +252,7 @@ impl Actor {
         if let Some(p) = self.proc.take() {
             p.terminate().await;
         }
+        tasks::all_stopped(&mut self.spec.tasks);
         self.fail_waiting("claude was stopped");
         self.cancel_pending();
     }
@@ -289,6 +290,7 @@ impl Actor {
         let busy = self.proj.busy();
         let undelivered = self.proj.undelivered();
         self.proj = Projector::default();
+        tasks::all_stopped(&mut self.spec.tasks);
         self.cancel_pending();
         self.fail_waiting(&why);
         // The previous client died between Claude taking the first prompt and
@@ -329,7 +331,7 @@ impl Actor {
     // ---- output ----
 
     async fn message(&mut self, m: &Value) {
-        let mut publish = false;
+        let mut publish = tasks::follow(&mut self.spec.tasks, m);
         for out in self.proj.on_message(m) {
             match out {
                 Out::Delta(d) => self.uplink.delta(&self.spec.session_id, d),
@@ -474,7 +476,7 @@ impl Actor {
 
     /// Hand a prompt to Claude, starting or resuming the process if needed.
     /// Returns the cursor to arm `/wait` with.
-    async fn send(&mut self, text: &str, source: Option<&str>) -> Result<i64, String> {
+    async fn send(&mut self, text: &str, files: &[files::Saved], source: Option<&str>) -> Result<i64, String> {
         if self.proc.is_none() {
             let (tx, mut rx) = oneshot::channel();
             self.start(Some(tx)).await;
@@ -493,13 +495,16 @@ impl Actor {
         if let Some(s) = source {
             p["source"] = json!(s);
         }
-        self.record(kinds::PROMPT_QUEUED, p);
-        self.proj.sent(&uuid, text, source);
+        if !files.is_empty() {
+            p["files"] = files::for_event(files);
+        }
+        self.record(kinds::PROMPT_QUEUED, p.clone());
+        self.proj.sent(p);
         if let Some(proc) = &self.proc {
             proc.write(&json!({
                 "type": "user",
                 "uuid": uuid,
-                "message": { "role": "user", "content": text },
+                "message": { "role": "user", "content": files::content(text, files) },
                 "parent_tool_use_id": null,
             }));
         }
@@ -509,18 +514,7 @@ impl Actor {
 
     async fn command(&mut self, cmd: Command, reply: ReplyTx) {
         let answer = match cmd {
-            Command::Send { text, .. } => {
-                if text.trim().is_empty() {
-                    Reply::error(400, "text is empty")
-                } else if let Some(reply) = self.answer_question_with(&text) {
-                    reply
-                } else {
-                    match self.send(&text, None).await {
-                        Ok(cursor) => Reply::ok(json!({ "ok": true, "bytes": text.len(), "cursor": cursor })),
-                        Err(e) => Reply::error(503, e),
-                    }
-                }
-            }
+            Command::Send { text, files, .. } => self.prompt(text, files).await,
             Command::Interrupt { .. } => {
                 if self.next_round.is_some() {
                     // Between two rounds nothing runs; ending the run is what
@@ -572,10 +566,44 @@ impl Actor {
                 }
             }
             Command::Answer { request_id, answer, .. } => self.answer(&request_id, answer),
-            Command::Upload { filename, content_base64, .. } => upload(&self.spec.request.cwd, &filename, &content_base64),
+            Command::Upload { filename, content_base64, .. } => match files::upload(&self.spec.request.cwd, &filename, &content_base64) {
+                Ok((path, bytes)) => Reply::ok(json!({ "ok": true, "path": path, "bytes": bytes })),
+                Err((status, e)) => Reply::error(status, e),
+            },
+            Command::PeekTask { task_id, from, .. } => match self.spec.tasks.iter().find(|t| t.id == task_id).cloned() {
+                None => Reply::error(404, format!("task {task_id:?} is unknown")),
+                Some(task) => {
+                    // Reading must not hold up the conversation.
+                    tokio::task::spawn_blocking(move || reply.send(tasks::peek(task, from)));
+                    return;
+                }
+            },
             Command::Create { .. } | Command::ListDir { .. } | Command::Delete { .. } => Reply::error(500, "not a session command"),
         };
         let _ = reply.send(answer);
+    }
+
+    async fn prompt(&mut self, text: String, attached: Vec<Attachment>) -> Reply {
+        if text.trim().is_empty() && attached.is_empty() {
+            return Reply::error(400, "text is empty");
+        }
+        let saved = match files::save(&self.spec.request.cwd, attached) {
+            Ok(s) => s,
+            Err((status, e)) => return Reply::error(status, e),
+        };
+        // An answer is text only, so it says where the files are.
+        let words = [text.trim(), &if saved.is_empty() { String::new() } else { files::list(&saved) }].join("\n\n");
+        let mut reply = match self.answer_question_with(words.trim()) {
+            Some(reply) => reply,
+            None => match self.send(&text, &saved, None).await {
+                Ok(cursor) => Reply::ok(json!({ "ok": true, "bytes": text.len(), "cursor": cursor })),
+                Err(e) => Reply::error(503, e),
+            },
+        };
+        if reply.is_ok() && !saved.is_empty() {
+            reply.body["files"] = saved.iter().map(|f| json!(f.path)).collect();
+        }
+        reply
     }
 
     // ---- questions ----
@@ -670,7 +698,7 @@ impl Actor {
             );
         }
         if let Some((_, prompt)) = self.next_round.take_if(|(t, _)| *t <= now) {
-            if let Err(e) = self.send(&prompt, Some("autopilot")).await {
+            if let Err(e) = self.send(&prompt, &[], Some("autopilot")).await {
                 self.end_autopilot("claude_exited");
                 self.record(kinds::TURN_INTERRUPTED, json!({ "reason": e }));
                 self.publish();
@@ -690,40 +718,5 @@ async fn sleep_until(t: Option<Instant>) {
     match t {
         Some(t) => tokio::time::sleep_until(t).await,
         None => std::future::pending().await,
-    }
-}
-
-/// Drop a file into `<cwd>/.po-k-inbox/`.
-fn upload(cwd: &str, filename: &str, content_base64: &str) -> Reply {
-    if filename.is_empty() || filename == "." || filename.contains(['/', '\\', '\0']) || filename.contains("..") {
-        return Reply::error(400, "filename must be a bare name (no slashes or ..)");
-    }
-    let bytes = match STANDARD.decode(content_base64) {
-        Ok(b) => b,
-        Err(e) => return Reply::error(400, format!("content_base64: {e}")),
-    };
-    let inbox = PathBuf::from(cwd).join(".po-k-inbox");
-    let target = inbox.join(filename);
-    match std::fs::create_dir_all(&inbox).and_then(|_| std::fs::write(&target, &bytes)) {
-        Ok(()) => Reply::ok(json!({ "ok": true, "path": target, "bytes": bytes.len() })),
-        Err(e) => Reply::error(500, format!("writing {}: {e}", target.display())),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn uploads_stay_in_the_inbox() {
-        let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().to_str().unwrap();
-        for bad in ["", ".", "..", "a/b", "../x", "a\\b"] {
-            assert_eq!(upload(cwd, bad, "aGk=").status, 400, "{bad:?}");
-        }
-        assert_eq!(upload(cwd, "a.txt", "%%").status, 400);
-        let r = upload(cwd, "a.txt", "aGk=");
-        assert_eq!(r.status, 200, "{:?}", r.body);
-        assert_eq!(std::fs::read(dir.path().join(".po-k-inbox/a.txt")).unwrap(), b"hi");
     }
 }

@@ -6,7 +6,7 @@
 //! an `Ack` — to the client itself.
 
 use anyhow::Result;
-use pok_proto::{kinds, Command, Delta, Event, Hello, HostInfo, HostView, Reply, ServerFrame, SessionInfo, SessionView, Status, StatusFold, UiFrame};
+use pok_proto::{kinds, Command, Delta, Event, Hello, HostInfo, HostView, Reason, Reply, ServerFrame, SessionInfo, SessionView, Status, StatusFold, Stopped, UiFrame};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -28,6 +28,13 @@ pub struct Fold {
     pub cost: Cost,
     /// Progress of an autopilot run, from its latest event.
     pub autopilot: Option<serde_json::Value>,
+    /// When the current stretch of work began: answering a question in the
+    /// middle does not start it over.
+    work_since: Option<String>,
+    /// When the status last changed.
+    status_since: Option<String>,
+    /// Why the session stopped, for each event that may decide the status.
+    stops: BTreeMap<i64, Stopped>,
 }
 
 /// `total_cost_usd` in a result is a running total of the Claude conversation.
@@ -52,7 +59,18 @@ impl Cost {
 
 impl Fold {
     pub fn apply(&mut self, e: &Event) {
+        let (was, was_busy) = (self.status.status().0, self.status.in_turn());
         self.status.apply(e.seq, &e.kind, &e.payload);
+        if self.status.in_turn() && !was_busy {
+            self.work_since = Some(e.ts.clone());
+        }
+        if self.status.status().0 != was || self.status_since.is_none() {
+            self.status_since = Some(e.ts.clone());
+        }
+        if let Some(s) = Stopped::by(e) {
+            self.stops.insert(e.seq, s);
+        }
+        self.stops.retain(|seq, _| self.status.may_decide(*seq));
         if e.kind == kinds::TURN_END {
             let c = &mut self.cost;
             if let Some(total) = e.payload["total_cost_usd"].as_f64() {
@@ -107,9 +125,17 @@ impl Row {
             info.pid = None;
             info.ended_at = info.ended_at.or_else(|| self.lost_at.clone());
         }
+        let since = if status == Status::Working { &self.fold.work_since } else { &self.fold.status_since };
+        let stopped = match (status, boundary) {
+            (Status::Working, _) => None,
+            (Status::Ended, None) => Some(Stopped { reason: Reason::Ended, text: "the box no longer knows it".into() }),
+            (_, seq) => seq.and_then(|s| self.fold.stops.get(&s).cloned()),
+        };
         SessionView {
             host: self.host.clone(),
             status,
+            since: self.lost_at.clone().or_else(|| since.clone()),
+            stopped,
             boundary_cursor: boundary.unwrap_or(0),
             cursor: self.last_seq,
             cost_usd: self.fold.cost.total(),
@@ -457,7 +483,13 @@ impl Fleet {
     // ---- commands ----
 
     pub async fn command(&self, host: &str, command: Command) -> Reply {
-        let timeout = Duration::from_secs(if matches!(command, Command::Create { .. }) { 90 } else { 30 });
+        // Files take their time on a slow line.
+        let timeout = Duration::from_secs(match &command {
+            Command::Create { request } if request.files.is_empty() => 90,
+            Command::Send { files, .. } if files.is_empty() => 30,
+            Command::Create { .. } | Command::Send { .. } | Command::Upload { .. } => 180,
+            _ => 30,
+        });
         let (rx, conn, id) = {
             let mut s = self.state.lock().unwrap();
             s.next_id += 1;
@@ -579,6 +611,32 @@ mod tests {
         f.apply(&end(4, 0.05));
         assert!((f.cost.total() - 0.30).abs() < 1e-9);
         assert_eq!((f.cost.input_tokens, f.cost.output_tokens), (30, 3));
+    }
+
+    #[test]
+    fn time_and_reason_follow_the_work() {
+        let mut row = Row { host: "box".into(), info: SessionInfo::default(), fold: Fold::default(), last_seq: 0, lost_at: None };
+        let step = |row: &mut Row, kind: &str| {
+            row.last_seq += 1;
+            let ts = format!("T{}", row.last_seq);
+            row.fold.apply(&Event { seq: row.last_seq, ts, kind: kind.into(), payload: json!({ "request_id": "r", "tool": "Bash" }) });
+            // What the database keeps must be enough to go on.
+            row.fold = serde_json::from_str(&serde_json::to_string(&row.fold).unwrap()).unwrap();
+            let v = row.view();
+            (v.since.unwrap_or_default(), v.stopped.map(|s| s.reason))
+        };
+        assert_eq!(step(&mut row, "cc_started"), ("T1".into(), None));
+        assert_eq!(step(&mut row, "prompt_queued"), ("T2".into(), None));
+        assert_eq!(step(&mut row, "user_prompt"), ("T2".into(), None));
+        assert_eq!(step(&mut row, "permission_request"), ("T4".into(), Some(Reason::Permission)));
+        assert_eq!(step(&mut row, "permission_decision"), ("T2".into(), None), "still the same work");
+        assert_eq!(step(&mut row, "autopilot_round"), ("T2".into(), None));
+        assert_eq!(step(&mut row, "stop"), ("T7".into(), Some(Reason::Finished)));
+        assert_eq!(step(&mut row, "turn_start"), ("T8".into(), None));
+        assert_eq!(step(&mut row, "turn_interrupted"), ("T9".into(), Some(Reason::CutOff)));
+        assert_eq!(row.fold.stops.len(), 2, "only what may still decide is kept");
+        row.lost_at = Some("L".into());
+        assert_eq!((row.view().since.as_deref(), row.view().stopped.unwrap().reason), (Some("L"), Reason::Ended));
     }
 
     #[tokio::test]

@@ -4,7 +4,8 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use pok_proto::Status;
 
-use super::{status_word, Problem};
+use super::tasks::Everywhere;
+use super::{Problem, StatusLabel};
 use crate::app::{app, Route};
 use crate::util::{confirm, dollars, short_path, when};
 
@@ -34,6 +35,7 @@ pub fn Home() -> impl IntoView {
                     <p>"Sessions that wait for you are at the top of their box."</p>
                 }.into_any(),
             }}
+            <Everywhere />
         </article>
     }
 }
@@ -97,7 +99,7 @@ pub fn Host(name: String) -> impl IntoView {
                                 <tr>
                                     <td><a href=Route::Session(s.info.session_id.clone()).href()>{s.info.name.clone()}</a></td>
                                     <td class="path">{short_path(&s.info.cwd, &home)}</td>
-                                    <td>{status_word(s.status)}</td>
+                                    <td><StatusLabel status=s.status since=s.since.clone() /></td>
                                     <td>{when(&s.info.started_at)}</td>
                                     <td class="num">{dollars(s.cost_usd)}</td>
                                 </tr>

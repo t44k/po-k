@@ -8,7 +8,7 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures::StreamExt;
-use pok_proto::{Answer, Command, Reply, Status};
+use pok_proto::{Answer, Attachment, Command, Reply, Status};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -24,7 +24,12 @@ use crate::server::{query, AppState};
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct MessageBody {
     /// The prompt. While a `user_question` is open this answers it instead.
+    #[serde(default)]
     pub text: String,
+    /// Files that go with it, 20 MB together. They are saved to
+    /// `<cwd>/.po-k-inbox/`; images are also shown to Claude directly.
+    #[serde(default)]
+    pub files: Vec<Attachment>,
 }
 
 /// `POST /sessions/{id}/files`
@@ -103,7 +108,7 @@ async fn command(state: &AppState, sid: &str, c: Command) -> Resp {
 }
 
 pub async fn message(State(state): State<AppState>, Path(sid): Path<String>, PokJson(b): PokJson<MessageBody>) -> Resp {
-    command(&state, &sid.clone(), Command::Send { sid, text: b.text }).await
+    command(&state, &sid.clone(), Command::Send { sid, text: b.text, files: b.files }).await
 }
 
 pub async fn interrupt(State(state): State<AppState>, Path(sid): Path<String>) -> Resp {
@@ -116,6 +121,16 @@ pub async fn clear(State(state): State<AppState>, Path(sid): Path<String>) -> Re
 
 pub async fn upload(State(state): State<AppState>, Path(sid): Path<String>, PokJson(b): PokJson<FileBody>) -> Resp {
     command(&state, &sid.clone(), Command::Upload { sid, filename: b.filename, content_base64: b.content_base64 }).await
+}
+
+/// `GET /sessions/{id}/tasks/{task_id}?from=`
+pub async fn task_output(State(state): State<AppState>, Path((sid, task_id)): Path<(String, String)>, RawQuery(q): RawQuery) -> Resp {
+    let from = match params::qget(q.as_deref().unwrap_or(""), "from").map(|v| v.parse()) {
+        None => None,
+        Some(Ok(n)) => Some(n),
+        Some(Err(_)) => return adapt(Reply::error(400, "from must be a position: the `to` of the previous answer")),
+    };
+    command(&state, &sid.clone(), Command::PeekTask { sid, task_id, from }).await
 }
 
 pub async fn set_model(State(state): State<AppState>, Path(sid): Path<String>, PokJson(b): PokJson<ModelBody>) -> Resp {

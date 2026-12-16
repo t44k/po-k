@@ -9,6 +9,8 @@
 //!   `question`        AskUserQuestion, then report the answer
 //!   `sleep <ms>`      a tool call of that length; can be interrupted
 //!   `background`      answer, go idle, then start a turn by itself
+//!   `see`             say what the message consisted of
+//!   `task <ms>`       a background command that prints a line every 50 ms
 //!   `fail`            end the turn with an API error
 //!   `crash`           print to stderr and exit 7
 //!   `args`            answer with the command line
@@ -185,7 +187,9 @@ impl Fake {
         let uuid = m["uuid"].clone();
         say(json!({ "type": "user", "isReplay": true, "uuid": uuid, "message": m["message"], "parent_tool_use_id": null }));
         self.save();
-        let prompt = m["message"]["content"].as_str().unwrap_or_default().to_string();
+        // A message with files is a list of blocks; the words come first.
+        let blocks = m["message"]["content"].as_array().cloned().unwrap_or_default();
+        let prompt = blocks.iter().find_map(|b| b["text"].as_str()).or(m["message"]["content"].as_str()).unwrap_or_default().to_string();
         let (cmd, rest) = prompt.split_once(' ').unwrap_or((&prompt, ""));
         let mut interrupted = false;
         let mut error = None;
@@ -212,6 +216,11 @@ impl Fake {
                 say(json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": "toolu_s", "content": "slept", "is_error": interrupted }] }, "parent_tool_use_id": null }));
                 said = "slept".into();
             }
+            "see" => said = blocks.iter().map(|b| b["source"]["media_type"].as_str().or(b["text"].as_str()).unwrap_or("?")).collect::<Vec<_>>().join(" | "),
+            "task" => {
+                self.task(rest.parse().unwrap());
+                said = "started".into();
+            }
             "fail" => error = Some("API Error: 529 Overloaded"),
             "crash" => die(7, "fake-claude: crashed on request"),
             "args" => said = args.join(" "),
@@ -236,6 +245,27 @@ impl Fake {
             text("the build is done");
             self.finish(Value::Null, Some("the build is done".into()), None);
         }
+    }
+
+    /// A command in the background. Its end does not start a turn here; the
+    /// `background` prompt covers that.
+    fn task(&mut self, ms: u64) {
+        self.n += 1;
+        let id = format!("b{}", self.n);
+        let file = std::env::current_dir().unwrap().join(format!(".fake-claude/{id}.output"));
+        let task = json!({ "task_id": id, "task_type": "local_bash", "description": "count", "start_time": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 });
+        say(json!({ "type": "system", "subtype": "background_tasks_changed", "tasks": [task] }));
+        say(json!({ "type": "user", "message": { "content": [] }, "parent_tool_use_id": null, "tool_use_result": { "backgroundTaskId": id, "backgroundOutputPath": file } }));
+        std::fs::write(&file, "").unwrap();
+        std::thread::spawn(move || {
+            let mut out = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+            for i in 1..=ms / 50 {
+                writeln!(out, "line {i}").unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            say(json!({ "type": "system", "subtype": "task_notification", "task_id": id, "status": "completed", "summary": "counted", "output_file": file }));
+            say(json!({ "type": "system", "subtype": "background_tasks_changed", "tasks": [] }));
+        });
     }
 
     fn finish(&mut self, uuid: Value, said: Option<String>, error: Option<&str>) {

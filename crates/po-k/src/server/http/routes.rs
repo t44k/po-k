@@ -37,6 +37,7 @@ const PAGE_QUERY: &[ParamDoc] = &[
 const LIST_QUERY: &[ParamDoc] = &[ParamDoc { name: "all", kind: "0|1", required: false, doc: "include ended sessions" }];
 const PURGE_QUERY: &[ParamDoc] = &[ParamDoc { name: "purge", kind: "0|1", required: false, doc: "delete an already ended session with its transcript" }];
 const DIRS_QUERY: &[ParamDoc] = &[ParamDoc { name: "path", kind: "string", required: false, doc: "absolute or ~/...; default the home directory" }];
+const FROM_QUERY: &[ParamDoc] = &[ParamDoc { name: "from", kind: "integer", required: false, doc: "go on from here: the `to` of the previous answer. Default: the latest part" }];
 const SINCE_QUERY: &[ParamDoc] = &[ParamDoc { name: "since", kind: "integer", required: false, doc: "resume after this seq (default 0)" }];
 const WAIT_QUERY: &[ParamDoc] = &[
     ParamDoc { name: "since", kind: "integer", required: false, doc: "the BOUNDARY cursor to wait past: `cursor` from POST /messages or `boundary_cursor` from /status. Default 0 = any past boundary satisfies" },
@@ -62,7 +63,7 @@ pub static ROUTES: &[RouteDoc] = &[
     RouteDoc { method: "GET", path: "/sessions", auth: true, summary: "live sessions of every box", query: LIST_QUERY, body: None, response: "[session]", mount: || get(sessions::list) },
     RouteDoc { method: "GET", path: "/sessions/{id}", auth: true, summary: "one session: settings, status, cost, cursors", query: &[], body: None, response: "session | 404", mount: || get(sessions::detail) },
     RouteDoc { method: "DELETE", path: "/sessions/{id}", auth: true, summary: "stop Claude and end the session; its transcript stays readable", query: PURGE_QUERY, body: None, response: "{ok, session_id}", mount: || delete(sessions::delete) },
-    RouteDoc { method: "POST", path: "/sessions/{id}/messages", auth: true, summary: "send a prompt (resumes a stopped session); returns the boundary cursor to arm /wait with", query: &[], body: Some("send_message"), response: "{ok, bytes, cursor}", mount: || post(sessions::message) },
+    RouteDoc { method: "POST", path: "/sessions/{id}/messages", auth: true, summary: "send a prompt, with files if you like (resumes a stopped session); returns the boundary cursor to arm /wait with", query: &[], body: Some("send_message"), response: "{ok, bytes, cursor, files?}", mount: || post(sessions::message) },
     RouteDoc { method: "GET", path: "/sessions/{id}/messages", auth: true, summary: "transcript page (user_prompt, assistant_message, tool_use, tool_result, turn_end)", query: PAGE_QUERY, body: None, response: "{messages[], next_cursor}", mount: || get(sessions::messages) },
     RouteDoc { method: "GET", path: "/sessions/{id}/messages/stream", auth: true, summary: "transcript as Server-Sent Events", query: SINCE_QUERY, body: None, response: "text/event-stream", mount: || get(sessions::messages_stream) },
     RouteDoc { method: "POST", path: "/sessions/{id}/interrupt", auth: true, summary: "interrupt the current turn (ends an autopilot run)", query: &[], body: None, response: "{ok}", mount: || post(sessions::interrupt) },
@@ -70,7 +71,8 @@ pub static ROUTES: &[RouteDoc] = &[
     RouteDoc { method: "POST", path: "/sessions/{id}/model", auth: true, summary: "switch the model, from the next turn on", query: &[], body: Some("set_model"), response: "{ok, model}", mount: || post(sessions::set_model) },
     RouteDoc { method: "POST", path: "/sessions/{id}/permission_mode", auth: true, summary: "switch the permission mode", query: &[], body: Some("set_permission_mode"), response: "{ok, permission_mode}", mount: || post(sessions::set_permission_mode) },
     RouteDoc { method: "POST", path: "/sessions/{id}/permission_requests/{req_id}", auth: true, summary: "answer a permission_request or user_question event", query: &[], body: Some("answer"), response: "{ok, request_id} | 404", mount: || post(sessions::answer) },
-    RouteDoc { method: "POST", path: "/sessions/{id}/files", auth: true, summary: "drop a file into <cwd>/.po-k-inbox/", query: &[], body: Some("upload_file"), response: "{ok, path, bytes}", mount: || post(sessions::upload) },
+    RouteDoc { method: "POST", path: "/sessions/{id}/files", auth: true, summary: "drop a file into <cwd>/.po-k-inbox/ without telling Claude", query: &[], body: Some("upload_file"), response: "{ok, path, bytes}", mount: || post(sessions::upload) },
+    RouteDoc { method: "GET", path: "/sessions/{id}/tasks/{task_id}", auth: true, summary: "look into a background task (the session lists them as `tasks`): what a command printed, or what an agent did", query: FROM_QUERY, body: None, response: "{task, text, events[], from, to, more}", mount: || get(sessions::task_output) },
     RouteDoc { method: "GET", path: "/sessions/{id}/events", auth: true, summary: "all events page (lifecycle, transcript, permissions, autopilot)", query: PAGE_QUERY, body: None, response: "{events[], next_cursor}", mount: || get(sessions::events) },
     RouteDoc { method: "GET", path: "/sessions/{id}/events/stream", auth: true, summary: "all events as Server-Sent Events", query: SINCE_QUERY, body: None, response: "text/event-stream", mount: || get(sessions::events_stream) },
     RouteDoc { method: "GET", path: "/sessions/{id}/cost", auth: true, summary: "token and cost totals (estimates by Claude Code)", query: &[], body: None, response: "{session_id, total_cost_usd, input_tokens, output_tokens, ...}", mount: || get(sessions::cost) },
@@ -108,6 +110,7 @@ mod tests {
     fn concrete(path: &str) -> String {
         path.replace("{id}", "x")
             .replace("{req_id}", "r")
+            .replace("{task_id}", "t")
             .replace("{host}", "h")
             .replace("{*rest}", "x/status")
     }

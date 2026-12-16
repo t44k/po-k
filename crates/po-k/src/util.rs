@@ -5,6 +5,10 @@ pub fn now_iso() -> String {
     chrono_lite::iso(now_epoch())
 }
 
+pub fn iso(epoch_secs: u64) -> String {
+    chrono_lite::iso(epoch_secs)
+}
+
 pub fn now_epoch() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()

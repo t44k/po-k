@@ -10,7 +10,8 @@ use wasm_bindgen::{closure::Closure, JsCast};
 use crate::app::{app, now};
 use crate::markdown;
 use crate::transcript::{result_text, str_of, tool_body, tool_summary, Answered, Body, Item, Kind, Prompt, Tone};
-use crate::util::{duration, when};
+use crate::util::{duration, size, when};
+use super::Elapsed;
 
 /// Which tool calls are unfolded. Kept outside the items, because an item is
 /// drawn again when its result arrives.
@@ -20,14 +21,19 @@ struct Unfolded(StoredValue<HashSet<i64>>);
 #[derive(Clone, Copy)]
 struct Cwd(Memo<String>);
 
+/// What [`show`] needs around it.
+pub fn provide_items(cwd: Memo<String>) {
+    provide_context(Unfolded(StoredValue::default()));
+    provide_context(Cwd(cwd));
+}
+
 /// Distance from the end that still counts as being there.
 const NEAR: i32 = 60;
 
 #[component]
-pub fn Transcript(items: Memo<Vec<Item>>, status: Memo<Option<Status>>, cwd: Memo<String>) -> impl IntoView {
+pub fn Transcript(items: Memo<Vec<Item>>, status: Memo<Option<Status>>, since: Memo<Option<String>>, cwd: Memo<String>) -> impl IntoView {
     let app = app();
-    provide_context(Unfolded(StoredValue::default()));
-    provide_context(Cwd(cwd));
+    provide_items(cwd);
     let node = NodeRef::<Div>::new();
     let at_end = RwSignal::new(true);
     let last_top = StoredValue::new(0);
@@ -134,7 +140,10 @@ pub fn Transcript(items: Memo<Vec<Item>>, status: Memo<Option<Status>>, cwd: Mem
                     {move || (!text.with(String::is_empty)).then(|| view! {
                         <div class="item text live"><div class="md" inner_html=move || markdown::render(&text.get())></div></div>
                     })}
-                    {move || working().then(|| view! { <p class="item working" role="status">{doing}</p> })}
+                    {move || working().then(|| view! {
+                        // Screen readers would read out every second of it.
+                        <p class="item working"><span role="status">{doing}</span>" "<span aria-hidden="true"><Elapsed since /></span></p>
+                    })}
                 </div>
             </div>
             {move || (!at_end.get()).then(|| view! {
@@ -151,7 +160,7 @@ trait Pipe: Sized {
 }
 impl<T> Pipe for T {}
 
-fn show(item: Item) -> AnyView {
+pub fn show(item: Item) -> AnyView {
     let time = when(&item.ev.ts);
     match &item.kind {
         Kind::Prompt(state) => {
@@ -166,9 +175,19 @@ fn show(item: Item) -> AnyView {
                 Prompt::Queued => "item prompt queued",
                 Prompt::Lost => "item prompt lost",
             };
+            let text = item.str("text").to_string();
+            let files = item.ev.payload["files"].as_array().cloned().unwrap_or_default();
             view! {
                 <div class=class>
-                    <p class="said">{item.str("text").to_string()}</p>
+                    {(!text.trim().is_empty()).then(|| view! { <p class="said">{text}</p> })}
+                    {(!files.is_empty()).then(|| view! {
+                        <ul class="chips">{files.iter().map(|f| view! {
+                            <li class="chip" title=str_of(f, "path").to_string()>
+                                <span class="file-name">{str_of(f, "name").to_string()}</span>
+                                <span class="quiet">{size(f["bytes"].as_u64().unwrap_or_default() as usize)}</span>
+                            </li>
+                        }).collect_view()}</ul>
+                    })}
                     <p class="meta">{time}{(!note.is_empty()).then(|| format!(" · {note}"))}</p>
                 </div>
             }

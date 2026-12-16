@@ -1882,7 +1882,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "po-k"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1918,7 +1918,7 @@ dependencies = [
 
 [[package]]
 name = "pok-proto"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "indexmap",
  "schemars",
@@ -1928,9 +1928,10 @@ dependencies = [
 
 [[package]]
 name = "pok-tests"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "axum",
+ "base64",
  "futures",
  "po-k",
  "pok-proto",
@@ -1944,7 +1945,7 @@ dependencies = [
 
 [[package]]
 name = "pok-web"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "console_error_panic_hook",
  "futures",

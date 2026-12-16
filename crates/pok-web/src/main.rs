@@ -3,6 +3,8 @@
 
 mod app;
 mod markdown;
+mod notify;
+mod term;
 mod transcript;
 mod util;
 mod view;
