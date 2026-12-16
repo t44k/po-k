@@ -60,7 +60,8 @@ choose a box and a directory, and type.
 
 To start both at boot: `po-k serve --install-systemd` on the server, and
 `po-k --install-systemd` on the boxes, with `client.server_url` set in
-`~/.config/po-k/po-k.yaml`.
+`~/.config/po-k/po-k.yaml`. The client's unit keeps the `PATH` of the shell you
+install it from, so that it finds `claude`; install again when that changes.
 
 ## HTTP
 
@@ -110,9 +111,9 @@ Typical flow: `hosts` → `connect(host, meta)` once to set where wake-ups go �
 - **Billing.** `claude -p` prefers `ANTHROPIC_API_KEY` over a subscription login
   whenever it is set. The client warns at startup and the dashboard shows what
   each box uses.
-- **Taking over in a terminal.** The dashboard shows a `claude --resume …`
-  command for every session. End the turn first, so that two processes do not
-  write one conversation.
+- **Taking over in a terminal.** End the session in the dashboard; it then shows
+  the `claude --resume …` command to copy. A running session has none, so that
+  two processes do not write one conversation.
 - **Permission mode** defaults to `bypassPermissions`. With another mode, Claude's
   requests appear in the dashboard and wait for an answer.
 

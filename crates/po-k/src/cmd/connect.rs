@@ -51,11 +51,19 @@ fn host_name(given: Option<&str>, configured: &str) -> Result<String> {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    if args.install_systemd {
-        return crate::systemd_install::install(crate::systemd_install::Role::Client, !args.system);
-    }
     let cfg_path = args.config.clone().unwrap_or_else(config::default_config_path);
     let mut cfg = config::load_from(&cfg_path).with_context(|| format!("loading {}", cfg_path.display()))?;
+    if args.install_systemd {
+        // The unit runs plain `po-k connect`: flags and variables given now
+        // would be lost, and the service could only fail.
+        if cfg.client.server_url.trim().is_empty() {
+            anyhow::bail!(
+                "the service reads its settings from the config file. Set client.server_url in {} first.",
+                config::default_config_path().display()
+            );
+        }
+        return crate::systemd_install::install(crate::systemd_install::Role::Client, !args.system);
+    }
     if let Some(tf) = &args.token_file {
         cfg.auth.bearer_token_file = tf.to_string_lossy().into_owned();
     }

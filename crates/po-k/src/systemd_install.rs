@@ -35,8 +35,17 @@ impl Role {
     }
 }
 
-pub fn unit_text(exe_path: &Path, role: Role) -> String {
+/// `path` is the `PATH` of whoever installs. The client needs it: a service
+/// starts with a bare one, where neither `claude` nor the tools it runs are.
+pub fn unit_text(exe_path: &Path, role: Role, path: Option<&str>) -> String {
     let exe = exe_path.display();
+    let env = match (role, path) {
+        (Role::Client, Some(p)) if !p.is_empty() => {
+            let p = p.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%");
+            format!("Environment=\"PATH={p}\"\n")
+        }
+        _ => String::new(),
+    };
     let args = role.args().join(" ");
     let description = role.description();
     format!(
@@ -46,6 +55,7 @@ pub fn unit_text(exe_path: &Path, role: Role) -> String {
          \n\
          [Service]\n\
          Type=simple\n\
+         {env}\
          ExecStart={exe} {args}\n\
          Restart=on-failure\n\
          RestartSec=3\n\
@@ -58,7 +68,8 @@ pub fn unit_text(exe_path: &Path, role: Role) -> String {
 
 pub fn install(role: Role, user: bool) -> Result<()> {
     let exe = std::env::current_exe().context("resolving current_exe")?;
-    let text = unit_text(&exe, role);
+    let path = std::env::var("PATH").ok();
+    let text = unit_text(&exe, role, path.as_deref());
     let target = if user {
         user_unit_path(role)?
     } else {
@@ -116,11 +127,19 @@ mod tests {
 
     #[test]
     fn unit_contains_required_fields() {
-        let text = unit_text(Path::new("/usr/local/bin/po-k"), Role::Server);
+        let text = unit_text(Path::new("/usr/local/bin/po-k"), Role::Server, Some("/a"));
         assert!(text.contains("Description=po-k"));
         assert!(text.contains("ExecStart=/usr/local/bin/po-k serve\n"));
         assert!(text.contains("Restart=on-failure"));
         assert!(text.contains("WantedBy=default.target"));
-        assert!(unit_text(Path::new("/x/po-k"), Role::Client).contains("ExecStart=/x/po-k connect\n"));
+        assert!(!text.contains("PATH="));
+    }
+
+    #[test]
+    fn the_client_keeps_the_path_it_was_installed_with() {
+        let text = unit_text(Path::new("/x/po-k"), Role::Client, Some("/opt/my tools:/usr/bin:/100%"));
+        assert!(text.contains("ExecStart=/x/po-k connect\n"));
+        assert!(text.contains("Type=simple\nEnvironment=\"PATH=/opt/my tools:/usr/bin:/100%%\"\nExecStart="), "{text}");
+        assert!(!unit_text(Path::new("/x/po-k"), Role::Client, None).contains("PATH="));
     }
 }
