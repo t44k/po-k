@@ -7,18 +7,25 @@ use pok_proto::Status;
 use super::tasks::Everywhere;
 use super::{Problem, StatusLabel};
 use crate::app::{app, Route};
-use crate::util::{confirm, dollars, short_path, when};
+use crate::util::{base_path, confirm, dollars, setting, short_path, when};
 
 #[component]
 pub fn Home() -> impl IntoView {
     let app = app();
     let address = window().location().host().unwrap_or_default();
     let secure = window().location().protocol().as_deref() == Ok("https:");
-    let command = format!("po-k --server {}://{address}", if secure { "wss" } else { "ws" });
+    let base = base_path();
+    let command = format!("po-k --server {}://{address}{}", if secure { "wss" } else { "ws" }, base.trim_end_matches('/'));
+    // A program that embeds po-k connects its boxes its own way.
+    let hint = setting("pok-client-hint");
     let state = Memo::new(move |_| (app.hosts.with(|h| h.is_empty()), app.sessions.with(|s| s.values().any(|s| s.status != Status::Ended))));
     view! {
         <article class="page">
             {move || match state.get() {
+                (true, _) if hint.is_some() => view! {
+                    <h1>"No box is connected yet"</h1>
+                    <p>{hint.clone()}</p>
+                }.into_any(),
                 (true, _) => view! {
                     <h1>"No box is connected yet"</h1>
                     <p>"Run this on every machine where Claude should work. It needs the same access token, as "

@@ -1,23 +1,26 @@
 //! The web dashboard: its files, its login, its WebSocket.
 //!
-//! Whoever gets in here can run commands on every box, so:
-//!   - the fleet token is exchanged for a cookie scripts cannot read and other
-//!     sites cannot send (`HttpOnly`, `SameSite=Strict`, limited to `/ui`);
+//! Whoever gets in here can run commands on boxes, so:
+//!   - standalone, the fleet token is exchanged for a cookie scripts cannot
+//!     read and other sites cannot send (`HttpOnly`, `SameSite=Strict`,
+//!     limited to `<prefix>/ui`); an embedding program signs people in its
+//!     own way ([`crate::auth::Auth::dashboard`]);
 //!   - the WebSocket also checks `Origin`, because browsers let any page open
 //!     one;
 //!   - the page runs under a Content-Security-Policy without inline script
 //!     beyond the one loader the build produced.
+//!
+//! Every link of the page is relative, so it works under any path prefix.
 
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
+use axum::extract::{FromRequestParts, OriginalUri, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use futures::{SinkExt, StreamExt};
-use hmac::{Hmac, Mac};
 use pok_proto::{Reply, UiFrame, UiRequest, MAX_FRAME_BYTES};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -31,11 +34,8 @@ use tokio::sync::mpsc;
 use super::db::{self, View};
 use super::http::body::PokJson;
 use super::AppState;
-use crate::auth::Token;
-use crate::util::now_epoch;
+use crate::auth::{Principal, COOKIE, LOGIN_DAYS};
 
-const COOKIE: &str = "pok_ui";
-const LOGIN_DAYS: u64 = 30;
 /// Events sent when a session is opened, and per "load older".
 const PAGE: i64 = 200;
 const PING_EVERY: Duration = Duration::from_secs(20);
@@ -43,43 +43,13 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
 // ---- login ----
 
-fn mac(token: &Token, expires: u64) -> Hmac<Sha256> {
-    let mut m = Hmac::<Sha256>::new_from_slice(token.raw().as_bytes()).expect("any key length");
-    m.update(format!("po-k dashboard login {expires}").as_bytes());
-    m
-}
-
-/// `<expiry>.<hmac>`: nothing to store, and a new fleet token logs everybody out.
-fn cookie_value(token: &Token, expires: u64) -> String {
-    let tag: String = mac(token, expires).finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
-    format!("{expires}.{tag}")
-}
-
-fn cookie_valid(token: &Token, value: &str, now: u64) -> bool {
-    let Some((expires, tag)) = value.split_once('.') else { return false };
-    let Ok(expires) = expires.parse::<u64>() else { return false };
-    if expires <= now || tag.len() != 64 {
-        return false;
-    }
-    let bytes: Option<Vec<u8>> = (0..32).map(|i| u8::from_str_radix(tag.get(i * 2..i * 2 + 2)?, 16).ok()).collect();
-    bytes.is_some_and(|b| mac(token, expires).verify_slice(&b).is_ok())
-}
-
-fn logged_in(state: &AppState, headers: &HeaderMap) -> bool {
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .filter_map(|c| c.trim().split_once('='))
-        .any(|(k, v)| k == COOKIE && cookie_valid(&state.token, v, now_epoch()))
-}
-
-fn set_cookie(headers: &HeaderMap, value: &str, max_age: u64) -> HeaderValue {
+/// `Path=<prefix>/ui`, from where the login was posted to.
+fn set_cookie(headers: &HeaderMap, original: &Uri, value: &str, max_age: u64) -> HeaderValue {
     // Behind a TLS proxy the cookie must never travel in the clear.
     let https = headers.get("x-forwarded-proto").is_some_and(|v| v == "https");
     let secure = if https { "; Secure" } else { "" };
-    format!("{COOKIE}={value}; Path=/ui; Max-Age={max_age}; HttpOnly; SameSite=Strict{secure}").parse().expect("cookie")
+    let path = original.path().rsplit_once("/ui/").map(|(prefix, _)| format!("{prefix}/ui")).unwrap_or_else(|| "/ui".into());
+    format!("{COOKIE}={value}; Path={path}; Max-Age={max_age}; HttpOnly; SameSite=Strict{secure}").parse().expect("cookie")
 }
 
 /// `POST /ui/login`
@@ -89,27 +59,37 @@ pub struct LoginBody {
     pub token: String,
 }
 
-pub async fn login(State(state): State<AppState>, headers: HeaderMap, PokJson(body): PokJson<LoginBody>) -> Response {
+pub async fn login(State(state): State<AppState>, OriginalUri(original): OriginalUri, headers: HeaderMap, PokJson(body): PokJson<LoginBody>) -> Response {
     if !same_origin(&headers) {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": "cross-origin request" }))).into_response();
     }
-    if !state.token.matches(body.token.trim()) {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid token" }))).into_response();
+    match state.auth.login(&body.token) {
+        Ok(value) => {
+            let cookie = set_cookie(&headers, &original, &value, LOGIN_DAYS * 86_400);
+            ([(header::SET_COOKIE, cookie)], Json(json!({ "ok": true }))).into_response()
+        }
+        Err(denied) => {
+            if denied.status == StatusCode::UNAUTHORIZED {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            denied.into_response()
+        }
     }
-    let max_age = LOGIN_DAYS * 86_400;
-    let cookie = set_cookie(&headers, &cookie_value(&state.token, now_epoch() + max_age), max_age);
-    ([(header::SET_COOKIE, cookie)], Json(json!({ "ok": true }))).into_response()
 }
 
-pub async fn logout(headers: HeaderMap) -> Response {
-    ([(header::SET_COOKIE, set_cookie(&headers, "", 0))], Json(json!({ "ok": true }))).into_response()
+pub async fn logout(OriginalUri(original): OriginalUri, headers: HeaderMap) -> Response {
+    ([(header::SET_COOKIE, set_cookie(&headers, &original, "", 0))], Json(json!({ "ok": true }))).into_response()
 }
 
 /// `GET /ui/session`: is this browser logged in? Answers 200 either way, so
 /// the page can ask without an error in the console.
-pub async fn whoami(State(state): State<AppState>, headers: HeaderMap) -> Json<Value> {
-    Json(json!({ "logged_in": logged_in(&state, &headers), "version": crate::version::VERSION }))
+pub async fn whoami(State(state): State<AppState>, req: Request) -> Json<Value> {
+    let (parts, _) = req.into_parts();
+    Json(json!({
+        "logged_in": state.auth.dashboard(&parts).is_ok(),
+        "login_url": state.auth.login_url(),
+        "version": crate::version::VERSION,
+    }))
 }
 
 /// Does the request come from our own page? Browsers always send `Origin` on
@@ -122,19 +102,20 @@ fn same_origin(headers: &HeaderMap) -> bool {
 
 // ---- files ----
 
+/// `crates/pok-web/dist`, or wherever `POK_WEB_DIST` said (see `build.rs`).
 #[derive(rust_embed::RustEmbed)]
-#[folder = "../pok-web/dist"]
+#[folder = "$POK_WEB_DIST"]
 #[allow_missing = true]
 struct Dist;
 
 const NOT_BUILT: &str = "<!doctype html><meta charset=utf-8><title>po-k</title><p>This po-k was built without the dashboard. \
-Build it with <code>mise run build</code>. The HTTP API works: see <a href=\"/help\">/help</a>.</p>";
+Build it with <code>mise run build</code>. The HTTP API works: see <a href=\"help\">help</a>.</p>";
 
 /// Serves the dashboard for everything that is not an API route.
-pub async fn asset(uri: &Uri, headers: &HeaderMap) -> Option<Response> {
+pub async fn asset(state: &AppState, uri: &Uri, headers: &HeaderMap) -> Option<Response> {
     let path = uri.path().trim_start_matches('/');
     if path.is_empty() || path == "index.html" {
-        return Some(index());
+        return Some(index(state));
     }
     let file = Dist::get(path)?;
     let etag = format!("\"{}\"", file.metadata.sha256_hash()[..16].iter().map(|b| format!("{b:02x}")).collect::<String>());
@@ -162,9 +143,9 @@ pub async fn asset(uri: &Uri, headers: &HeaderMap) -> Option<Response> {
     )
 }
 
-fn index() -> Response {
+fn index(state: &AppState) -> Response {
     let html = Dist::get("index.html").map(|f| String::from_utf8_lossy(&f.data).into_owned());
-    let html = html.unwrap_or_else(|| NOT_BUILT.to_string());
+    let html = html.map(|h| with_settings(state, h)).unwrap_or_else(|| NOT_BUILT.to_string());
     let csp = csp(&html);
     Response::builder()
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
@@ -174,6 +155,25 @@ fn index() -> Response {
         .header(header::REFERRER_POLICY, "no-referrer")
         .body(Body::from(html))
         .expect("response")
+}
+
+/// What the page cannot know by itself, as `<meta>` tags: where people sign
+/// in when it is not here, and what to tell them about connecting boxes.
+fn with_settings(state: &AppState, html: String) -> String {
+    let mut tags = String::new();
+    for (name, value) in [("pok-login", state.auth.login_url()), ("pok-client-hint", state.client_hint.as_deref().map(str::to_string))] {
+        if let Some(v) = value {
+            tags.push_str(&format!("<meta name=\"{name}\" content=\"{}\" />", attribute(&v)));
+        }
+    }
+    match html.find("</head>") {
+        Some(i) if !tags.is_empty() => format!("{}{tags}{}", &html[..i], &html[i..]),
+        _ => html,
+    }
+}
+
+fn attribute(v: &str) -> String {
+    v.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
 /// Scripts: our own files, WebAssembly, and exactly the inline loader in this
@@ -198,24 +198,31 @@ fn csp(html: &str) -> String {
 
 // ---- live connection ----
 
-pub async fn ws(State(state): State<AppState>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
-    if !same_origin(&headers) {
+pub async fn ws(State(state): State<AppState>, req: Request) -> Response {
+    let (mut parts, _) = req.into_parts();
+    if !same_origin(&parts.headers) {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": "cross-origin WebSocket" }))).into_response();
     }
-    if !logged_in(&state, &headers) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "log in first" }))).into_response();
-    }
-    ws.max_message_size(MAX_FRAME_BYTES).max_frame_size(MAX_FRAME_BYTES).on_upgrade(move |ws| run(state, ws))
+    let who = match state.auth.dashboard(&parts) {
+        Ok(p) => p,
+        Err(denied) => return denied.into_response(),
+    };
+    let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
+        Ok(ws) => ws,
+        Err(e) => return e.into_response(),
+    };
+    ws.max_message_size(MAX_FRAME_BYTES).max_frame_size(MAX_FRAME_BYTES).on_upgrade(move |ws| run(state, ws, who))
 }
 
-async fn run(state: AppState, ws: WebSocket) {
+async fn run(state: AppState, ws: WebSocket, who: Principal) {
     let mut opened = Opened { state: state.clone(), sids: HashSet::new() };
     // Subscribe before the snapshot: whatever changes in between arrives twice
     // rather than never.
     let mut news = state.fleet.subscribe();
     let (mut sink, mut stream) = ws.split();
     let (reply_tx, mut replies) = mpsc::unbounded_channel::<UiFrame>();
-    let snapshot = UiFrame::Snapshot { version: crate::version::VERSION.into(), hosts: state.fleet.hosts(), sessions: state.fleet.sessions(None) };
+    let snapshot =
+        UiFrame::Snapshot { version: crate::version::VERSION.into(), hosts: state.fleet.hosts_for(&who), sessions: state.fleet.sessions_for(None, &who) };
     if send(&mut sink, &snapshot).await.is_err() {
         return;
     }
@@ -232,13 +239,13 @@ async fn run(state: AppState, ws: WebSocket) {
                     tracing::debug!("unreadable frame from a dashboard");
                     return;
                 };
-                match request(&state, &mut opened, &reply_tx, req).await {
+                match request(&state, &who, &mut opened, &reply_tx, req).await {
                     Some(f) => send(&mut sink, &f).await,
                     None => Ok(()),
                 }
             }
             n = news.recv() => match n {
-                Ok(b) if b.sid.as_ref().is_none_or(|s| opened.sids.contains(s)) => send(&mut sink, &b.frame).await,
+                Ok(b) if who.permits(b.owner.as_deref()) && b.sid.as_ref().is_none_or(|s| opened.sids.contains(s)) => send(&mut sink, &b.frame).await,
                 Ok(_) => Ok(()),
                 Err(RecvError::Lagged(_)) => send(&mut sink, &UiFrame::Resync).await,
                 Err(RecvError::Closed) => return,
@@ -281,7 +288,23 @@ impl Drop for Opened {
     }
 }
 
-async fn request(state: &AppState, opened: &mut Opened, replies: &mpsc::UnboundedSender<UiFrame>, req: UiRequest) -> Option<UiFrame> {
+fn unknown(id: u64, what: &str) -> Option<UiFrame> {
+    Some(UiFrame::Reply { id, reply: Reply::error(404, format!("{what} not found")) })
+}
+
+async fn request(state: &AppState, who: &Principal, opened: &mut Opened, replies: &mpsc::UnboundedSender<UiFrame>, req: UiRequest) -> Option<UiFrame> {
+    // What this dashboard may not see does not exist for it.
+    match &req {
+        UiRequest::Open { sid, .. } | UiRequest::Older { sid, .. } if !state.fleet.sees_session(who, sid) => return None,
+        UiRequest::Purge { id, sid } if !state.fleet.sees_session(who, sid) => return unknown(*id, &format!("session {sid}")),
+        UiRequest::ForgetHost { id, host } if !state.fleet.sees_host(who, host) => return unknown(*id, &format!("host {host:?}")),
+        UiRequest::Command { id, host, command } => match command.sid() {
+            Some(sid) if !state.fleet.sees_session(who, sid) => return unknown(*id, &format!("session {sid}")),
+            None if !state.fleet.sees_host(who, host) => return unknown(*id, &format!("host {host:?}")),
+            _ => {}
+        },
+        _ => {}
+    }
     match req {
         UiRequest::Open { sid, since } => {
             if opened.sids.insert(sid.clone()) {
@@ -341,19 +364,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn login_cookies_expire_and_depend_on_the_token() {
-        let t = Token::new("secret");
-        let v = cookie_value(&t, 1000);
-        assert!(cookie_valid(&t, &v, 999));
-        assert!(!cookie_valid(&t, &v, 1000));
-        assert!(!cookie_valid(&Token::new("other"), &v, 999));
-        assert!(!cookie_valid(&t, &v.replacen("1000", "9999", 1), 999), "the expiry is signed");
-        for junk in ["", ".", "1000.", "x.y", "9999.zz", &format!("9999.{}", "é".repeat(32))] {
-            assert!(!cookie_valid(&t, junk, 1), "{junk:?}");
-        }
-    }
-
-    #[test]
     fn origin_must_be_ours() {
         let h = |pairs: &[(&'static str, &str)]| {
             let mut m = HeaderMap::new();
@@ -372,11 +382,30 @@ mod tests {
     #[tokio::test]
     async fn the_page_is_there_and_unknown_files_are_not() {
         let h = HeaderMap::new();
-        let page = asset(&Uri::from_static("/"), &h).await.unwrap();
+        let state = crate::server::http::test_support::test_state().await;
+        let page = asset(&state, &Uri::from_static("/"), &h).await.unwrap();
         assert!(page.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap().starts_with("default-src 'none'"));
         for path in ["/nope.js", "/../Cargo.toml", "/%2e%2e/Cargo.toml", "/../src/main.rs"] {
-            assert!(asset(&Uri::try_from(path).unwrap(), &h).await.is_none(), "{path}");
+            assert!(asset(&state, &Uri::try_from(path).unwrap(), &h).await.is_none(), "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn settings_go_into_the_head_escaped() {
+        let mut state = crate::server::http::test_support::test_state().await;
+        let html = "<html><head><title>x</title></head><body></body></html>".to_string();
+        assert_eq!(with_settings(&state, html.clone()), html, "nothing to say: unchanged");
+        state.client_hint = Some("<b>\"x\"</b> & co".into());
+        let out = with_settings(&state, html);
+        assert!(out.contains("<meta name=\"pok-client-hint\" content=\"&lt;b&gt;&quot;x&quot;&lt;/b&gt; &amp; co\" /></head>"), "{out}");
+    }
+
+    #[test]
+    fn the_cookie_lives_under_the_prefix() {
+        let h = HeaderMap::new();
+        let at = |p: &'static str| set_cookie(&h, &Uri::from_static(p), "v", 1).to_str().unwrap().to_string();
+        assert!(at("/ui/login").contains("Path=/ui;"));
+        assert!(at("/pok/ui/login").contains("Path=/pok/ui;"));
     }
 
     #[test]

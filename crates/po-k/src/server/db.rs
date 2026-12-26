@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     info     TEXT NOT NULL,
     fold     TEXT NOT NULL,
     last_seq INTEGER NOT NULL DEFAULT 0,
-    lost_at  TEXT
+    lost_at  TEXT,
+    owner    TEXT
 );
 CREATE TABLE IF NOT EXISTS events (
     sid     TEXT NOT NULL,
@@ -36,9 +37,13 @@ CREATE INDEX IF NOT EXISTS events_by_kind ON events (sid, kind, seq);
 CREATE TABLE IF NOT EXISTS clients (
     host         TEXT PRIMARY KEY,
     info         TEXT NOT NULL,
-    last_seen_at TEXT NOT NULL
+    last_seen_at TEXT NOT NULL,
+    owner        TEXT
 );
 "#;
+
+/// Columns added after a table was first made: `(table, column, type)`.
+const ADDED: &[(&str, &str, &str)] = &[("sessions", "owner", "TEXT"), ("clients", "owner", "TEXT")];
 
 pub async fn open(path: &Path) -> Result<Db> {
     if let Some(parent) = path.parent() {
@@ -55,22 +60,34 @@ pub async fn open(path: &Path) -> Result<Db> {
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     sqlx::raw_sql(SCHEMA).execute(&db).await.context("creating tables")?;
+    for (table, column, kind) in ADDED {
+        let have: Vec<(String,)> = sqlx::query_as(&format!("SELECT name FROM pragma_table_info('{table}')")).fetch_all(&db).await?;
+        if !have.iter().any(|(c,)| c == column) {
+            sqlx::raw_sql(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}")).execute(&db).await.with_context(|| format!("adding {table}.{column}"))?;
+        }
+    }
     super::hub::store::apply_schema(&db).await?;
     Ok(db)
 }
 
 // ---- clients ----
 
-pub async fn load_clients(db: &Db) -> Result<Vec<(HostInfo, String)>> {
-    let rows: Vec<(String, String)> = sqlx::query_as("SELECT info, last_seen_at FROM clients").fetch_all(db).await.context("reading clients")?;
-    Ok(rows.into_iter().filter_map(|(i, seen)| Some((serde_json::from_str(&i).ok()?, seen))).collect())
+/// Every box: what it reported, its owner, when it was last seen.
+pub async fn load_clients(db: &Db) -> Result<Vec<(HostInfo, Option<String>, String)>> {
+    let rows: Vec<(String, Option<String>, String)> =
+        sqlx::query_as("SELECT info, owner, last_seen_at FROM clients").fetch_all(db).await.context("reading clients")?;
+    Ok(rows.into_iter().filter_map(|(i, owner, seen)| Some((serde_json::from_str(&i).ok()?, owner, seen))).collect())
 }
 
-pub async fn save_client(db: &Db, info: &HostInfo, seen: &str) -> Result<()> {
-    sqlx::query("INSERT INTO clients (host, info, last_seen_at) VALUES (?1, ?2, ?3) ON CONFLICT(host) DO UPDATE SET info = ?2, last_seen_at = ?3")
+pub async fn save_client(db: &Db, info: &HostInfo, owner: Option<&str>, seen: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO clients (host, info, last_seen_at, owner) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(host) DO UPDATE SET info = ?2, last_seen_at = ?3, owner = ?4",
+    )
         .bind(&info.host)
         .bind(serde_json::to_string(info)?)
         .bind(seen)
+        .bind(owner)
         .execute(db)
         .await
         .context("saving client")?;
@@ -85,13 +102,14 @@ pub async fn delete_client(db: &Db, host: &str) -> Result<()> {
 // ---- sessions ----
 
 pub async fn load_sessions(db: &Db) -> Result<Vec<Row>> {
-    let rows: Vec<(String, String, String, i64, Option<String>)> =
-        sqlx::query_as("SELECT host, info, fold, last_seq, lost_at FROM sessions").fetch_all(db).await.context("reading sessions")?;
+    type Columns = (String, Option<String>, String, String, i64, Option<String>);
+    let rows: Vec<Columns> =
+        sqlx::query_as("SELECT host, owner, info, fold, last_seq, lost_at FROM sessions").fetch_all(db).await.context("reading sessions")?;
     rows.into_iter()
-        .map(|(host, info, fold, last_seq, lost_at)| {
+        .map(|(host, owner, info, fold, last_seq, lost_at)| {
             let info: SessionInfo = serde_json::from_str(&info).context("session info")?;
             let fold: Fold = serde_json::from_str(&fold).context("session state")?;
-            Ok(Row { host, info, fold, last_seq, lost_at })
+            Ok(Row { host, owner, info, fold, last_seq, lost_at })
         })
         .collect()
 }
@@ -111,8 +129,8 @@ pub async fn save_session(db: &Db, row: &Row, events: &[Event]) -> Result<()> {
             .context("storing event")?;
     }
     sqlx::query(
-        "INSERT INTO sessions (sid, host, info, fold, last_seq, lost_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT(sid) DO UPDATE SET host = ?2, info = ?3, fold = ?4, last_seq = ?5, lost_at = ?6",
+        "INSERT INTO sessions (sid, host, info, fold, last_seq, lost_at, owner) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(sid) DO UPDATE SET host = ?2, info = ?3, fold = ?4, last_seq = ?5, lost_at = ?6, owner = ?7",
     )
     .bind(&row.info.session_id)
     .bind(&row.host)
@@ -120,6 +138,7 @@ pub async fn save_session(db: &Db, row: &Row, events: &[Event]) -> Result<()> {
     .bind(serde_json::to_string(&row.fold)?)
     .bind(row.last_seq)
     .bind(&row.lost_at)
+    .bind(&row.owner)
     .execute(&mut *tx)
     .await
     .context("storing session")?;

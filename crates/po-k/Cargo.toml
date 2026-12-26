@@ -29,7 +29,7 @@ nix = { workspace = true }
 pok-proto = { workspace = true, features = ["schema"] }
 rand = { workspace = true }
 reqwest = { workspace = true }
-rust-embed = { workspace = true }
+rust-embed = { workspace = true, features = ["interpolate-folder-path"] }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

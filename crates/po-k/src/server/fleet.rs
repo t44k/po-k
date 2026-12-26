@@ -15,6 +15,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 
 use super::db::{self, Db};
 use super::event_bus::EventBus;
+use crate::auth::{ClientGrant, Principal};
 use crate::util::now_iso;
 
 /// Frames a slow dashboard may lag behind before it has to start over.
@@ -99,6 +100,8 @@ impl Fold {
 #[derive(Debug, Clone)]
 pub struct Row {
     pub host: String,
+    /// The owner of its box when the box last reported it.
+    pub owner: Option<String>,
     pub info: SessionInfo,
     pub fold: Fold,
     pub last_seq: i64,
@@ -149,6 +152,9 @@ impl Row {
 pub struct Broadcast {
     /// Only for dashboards that have this session open.
     pub sid: Option<String>,
+    /// The owner of the box it is about: only dashboards that may see that
+    /// box get it.
+    pub owner: Option<String>,
     pub frame: Arc<UiFrame>,
 }
 
@@ -162,6 +168,7 @@ struct Conn {
 
 struct HostState {
     info: HostInfo,
+    owner: Option<String>,
     last_seen_at: Option<String>,
     conn: Option<Conn>,
     /// When the connection went away, or the server started without one.
@@ -197,8 +204,8 @@ pub struct Accepted {
 impl Fleet {
     pub async fn load(db: Db) -> Result<Self> {
         let mut state = State::default();
-        for (info, seen) in db::load_clients(&db).await? {
-            let h = HostState { info: info.clone(), last_seen_at: Some(seen), conn: None, offline_since: Instant::now() };
+        for (info, owner, seen) in db::load_clients(&db).await? {
+            let h = HostState { info: info.clone(), owner, last_seen_at: Some(seen), conn: None, offline_since: Instant::now() };
             state.hosts.insert(info.host.clone(), h);
         }
         for row in db::load_sessions(&db).await? {
@@ -234,6 +241,27 @@ impl Fleet {
         s.sessions.values().filter(|r| host.is_none_or(|h| r.host == h)).map(Row::view).collect()
     }
 
+    /// The boxes this principal may see.
+    pub fn hosts_for(&self, who: &Principal) -> Vec<HostView> {
+        self.state.lock().unwrap().hosts.values().filter(|h| who.permits(h.owner.as_deref())).map(host_view).collect()
+    }
+
+    /// The sessions this principal may see, of one box or of all.
+    pub fn sessions_for(&self, host: Option<&str>, who: &Principal) -> Vec<SessionView> {
+        let s = self.state.lock().unwrap();
+        s.sessions.values().filter(|r| host.is_none_or(|h| r.host == h) && who.permits(r.owner.as_deref())).map(Row::view).collect()
+    }
+
+    /// May this principal see the box? `false` for a box nobody knows.
+    pub fn sees_host(&self, who: &Principal, host: &str) -> bool {
+        self.state.lock().unwrap().hosts.get(host).is_some_and(|h| who.permits(h.owner.as_deref()))
+    }
+
+    /// May this principal see the session? `false` for one nobody knows.
+    pub fn sees_session(&self, who: &Principal, sid: &str) -> bool {
+        self.state.lock().unwrap().sessions.get(sid).is_some_and(|r| who.permits(r.owner.as_deref()))
+    }
+
     pub fn session(&self, sid: &str) -> Option<Row> {
         self.state.lock().unwrap().sessions.get(sid).cloned()
     }
@@ -242,25 +270,47 @@ impl Fleet {
         self.ui.subscribe()
     }
 
-    fn announce(&self, sid: Option<&str>, frame: UiFrame) {
-        let _ = self.ui.send(Broadcast { sid: sid.map(str::to_string), frame: Arc::new(frame) });
+    fn announce(&self, owner: Option<String>, sid: Option<&str>, frame: UiFrame) {
+        let _ = self.ui.send(Broadcast { sid: sid.map(str::to_string), owner, frame: Arc::new(frame) });
+    }
+
+    fn owner_of_session(&self, sid: &str) -> Option<String> {
+        self.state.lock().unwrap().sessions.get(sid).and_then(|r| r.owner.clone())
     }
 
     // ---- clients ----
 
-    /// Register a client. `Err` = refused, with the reason to tell it.
+    /// Register a client that names itself. `Err` = refused, with the reason
+    /// to tell it.
     pub async fn connect(&self, hello: Hello) -> Result<Accepted, String> {
+        self.connect_as(hello, &ClientGrant::default()).await
+    }
+
+    /// Register a client under what [`crate::auth::Auth::client`] granted it.
+    pub async fn connect_as(&self, mut hello: Hello, grant: &ClientGrant) -> Result<Accepted, String> {
+        if let Some(name) = &grant.host {
+            hello.info.host = name.clone();
+        }
         let host = hello.info.host.clone();
         if !valid_host(&host) {
             return Err(format!("host name {host:?} is not valid; use letters, digits, '-', '_' and '.' (po-k --name <name>)"));
         }
         let _w = self.write.lock().await;
+        // The name now belongs to somebody else (a box was deleted, and a new
+        // one of another owner got its name): what the old one left is not
+        // the new owner's to read.
+        let previous = self.state.lock().unwrap().hosts.get(&host).map(|h| h.owner.clone());
+        if let Some(previous) = previous.filter(|p| *p != grant.owner) {
+            self.purge_host(&host, previous).await;
+        }
         let now = now_iso();
         let (tx, frames) = mpsc::unbounded_channel();
         let conn = {
             let mut s = self.state.lock().unwrap();
             if let Some(c) = s.hosts.get(&host).and_then(|h| h.conn.as_ref()) {
-                if c.instance != hello.instance {
+                // A name the server handed out is proof enough: the newcomer
+                // is that box, the old connection is stale.
+                if c.instance != hello.instance && grant.host.is_none() {
                     return Err(format!("another box is already connected as {host:?}; start this client with --name <other name>"));
                 }
             }
@@ -268,13 +318,17 @@ impl Fleet {
             let id = s.next_id;
             // Replacing the old connection drops its channel, which ends it.
             let c = Conn { id, instance: hello.instance, tx: tx.clone(), pending: HashMap::new() };
-            s.hosts.insert(
-                host.clone(),
-                HostState { info: hello.info.clone(), last_seen_at: Some(now.clone()), conn: Some(c), offline_since: Instant::now() },
-            );
+            let state = HostState {
+                info: hello.info.clone(),
+                owner: grant.owner.clone(),
+                last_seen_at: Some(now.clone()),
+                conn: Some(c),
+                offline_since: Instant::now(),
+            };
+            s.hosts.insert(host.clone(), state);
             id
         };
-        log_db(db::save_client(&self.db, &hello.info, &now).await);
+        log_db(db::save_client(&self.db, &hello.info, grant.owner.as_deref(), &now).await);
 
         // Reconcile: learn new sessions, note the ones the box no longer has.
         let mut have = BTreeMap::new();
@@ -306,16 +360,39 @@ impl Fleet {
     }
 
     pub async fn disconnected(&self, host: &str, conn: u64) {
-        let info = {
+        let (info, owner) = {
             let mut s = self.state.lock().unwrap();
             let Some(h) = s.hosts.get_mut(host).filter(|h| h.conn.as_ref().is_some_and(|c| c.id == conn)) else { return };
             h.conn = None; // also answers pending commands: their senders drop
             h.offline_since = Instant::now();
             h.last_seen_at = Some(now_iso());
-            h.info.clone()
+            (h.info.clone(), h.owner.clone())
         };
-        log_db(db::save_client(&self.db, &info, &now_iso()).await);
+        log_db(db::save_client(&self.db, &info, owner.as_deref(), &now_iso()).await);
         self.announce_host(host);
+    }
+
+    /// Delete a box's record and every session it had, transcripts included.
+    /// Dashboards of `owner` hear that they are gone. Call with `write` held.
+    async fn purge_host(&self, host: &str, owner: Option<String>) {
+        tracing::warn!(host, ?owner, "the box's name has a new owner; deleting what the old one left");
+        let sids: Vec<String> = {
+            let mut s = self.state.lock().unwrap();
+            let sids: Vec<String> = s.sessions.iter().filter(|(_, r)| r.host == host).map(|(sid, _)| sid.clone()).collect();
+            for sid in &sids {
+                s.sessions.remove(sid);
+            }
+            s.hosts.remove(host);
+            sids
+        };
+        for sid in sids {
+            log_db(db::delete_session(&self.db, &sid).await);
+            self.announce(owner.clone(), None, UiFrame::SessionRemoved { sid: sid.clone() });
+            self.bus.notify(&sid).await;
+            self.bus.drop_session(&sid).await;
+        }
+        log_db(db::delete_client(&self.db, host).await);
+        self.announce(owner, None, UiFrame::HostRemoved { host: host.to_string() });
     }
 
     /// Is this still the connection that speaks for the box?
@@ -329,35 +406,40 @@ impl Fleet {
             return;
         }
         info.host = host.to_string();
-        if let Some(h) = self.state.lock().unwrap().hosts.get_mut(host) {
-            h.info = info.clone();
-        }
-        log_db(db::save_client(&self.db, &info, &now_iso()).await);
+        let owner = match self.state.lock().unwrap().hosts.get_mut(host) {
+            Some(h) => {
+                h.info = info.clone();
+                h.owner.clone()
+            }
+            None => return,
+        };
+        log_db(db::save_client(&self.db, &info, owner.as_deref(), &now_iso()).await);
         self.announce_host(host);
     }
 
     fn announce_host(&self, host: &str) {
         if let Some(h) = self.host(host) {
-            self.announce(None, UiFrame::Host { host: Box::new(h) });
+            self.announce(h.owner.clone(), None, UiFrame::Host { host: Box::new(h) });
         }
     }
 
     /// Forget an offline box. Its sessions count as ended; transcripts stay.
     pub async fn forget_host(&self, host: &str) -> bool {
         let _w = self.write.lock().await;
-        let sids: Vec<String> = {
+        let (sids, owner) = {
             let mut s = self.state.lock().unwrap();
             if s.hosts.get(host).is_none_or(|h| h.conn.is_some()) {
                 return false;
             }
-            s.hosts.remove(host);
-            s.sessions.iter().filter(|(_, r)| r.host == host && r.status().0 != Status::Ended).map(|(sid, _)| sid.clone()).collect()
+            let owner = s.hosts.remove(host).and_then(|h| h.owner);
+            let sids: Vec<String> = s.sessions.iter().filter(|(_, r)| r.host == host && r.status().0 != Status::Ended).map(|(sid, _)| sid.clone()).collect();
+            (sids, owner)
         };
         log_db(db::delete_client(&self.db, host).await);
         for sid in sids {
             self.lose(&sid).await;
         }
-        self.announce(None, UiFrame::HostRemoved { host: host.to_string() });
+        self.announce(owner, None, UiFrame::HostRemoved { host: host.to_string() });
         true
     }
 
@@ -366,15 +448,17 @@ impl Fleet {
     /// Create or update a session. Returns its last stored seq, or `None` if
     /// the id belongs to another box that is connected (somebody copied a
     /// state directory). When that one is gone, the box was renamed, and its
-    /// sessions come along. Call with `write` held.
+    /// sessions come along, but never to a box of another owner. Call with
+    /// `write` held.
     async fn put_session(&self, host: &str, info: SessionInfo) -> Option<i64> {
         let sid = info.session_id.clone();
         let row = {
             let mut s = self.state.lock().unwrap();
-            let owner = s.sessions.get(&sid).and_then(|r| s.hosts.get(&r.host));
-            let owner_is_here = owner.is_some_and(|h| h.conn.is_some());
+            let owner = s.hosts.get(host).and_then(|h| h.owner.clone());
+            let had = s.sessions.get(&sid).and_then(|r| s.hosts.get(&r.host));
+            let had_is_here = had.is_some_and(|h| h.conn.is_some());
             match s.sessions.get_mut(&sid) {
-                Some(r) if r.host != host && owner_is_here => {
+                Some(r) if (r.host != host && had_is_here) || r.owner != owner => {
                     tracing::warn!(host, %sid, owner = %r.host, "client reported a session of another box; ignored");
                     return None;
                 }
@@ -385,14 +469,14 @@ impl Fleet {
                     r.clone()
                 }
                 None => {
-                    let r = Row { host: host.into(), info, fold: Fold::default(), last_seq: 0, lost_at: None };
+                    let r = Row { host: host.into(), owner, info, fold: Fold::default(), last_seq: 0, lost_at: None };
                     s.sessions.insert(sid.clone(), r.clone());
                     r
                 }
             }
         };
         log_db(db::save_session(&self.db, &row, &[]).await);
-        self.announce(None, UiFrame::Session { session: Box::new(row.view()) });
+        self.announce(row.owner.clone(), None, UiFrame::Session { session: Box::new(row.view()) });
         Some(row.last_seq)
     }
 
@@ -415,7 +499,7 @@ impl Fleet {
         };
         tracing::warn!(sid, host = %row.host, "the box no longer knows this session");
         log_db(db::save_session(&self.db, &row, &[]).await);
-        self.announce(None, UiFrame::Session { session: Box::new(row.view()) });
+        self.announce(row.owner.clone(), None, UiFrame::Session { session: Box::new(row.view()) });
         self.bus.notify(sid).await;
     }
 
@@ -445,20 +529,21 @@ impl Fleet {
         db::save_session(&self.db, &row, &fresh).await?;
         let last = row.last_seq;
         let view = row.view();
+        let owner = row.owner.clone();
         self.state.lock().unwrap().sessions.insert(sid.to_string(), row);
-        self.announce(Some(sid), UiFrame::Events { sid: sid.into(), events: fresh });
+        self.announce(owner.clone(), Some(sid), UiFrame::Events { sid: sid.into(), events: fresh });
         // The tail moves with every event; that alone is not news.
         if (before.status, before.boundary_cursor, before.cost_usd) != (view.status, view.boundary_cursor, view.cost_usd) {
-            self.announce(None, UiFrame::Session { session: Box::new(view) });
+            self.announce(owner, None, UiFrame::Session { session: Box::new(view) });
         }
         self.bus.notify(sid).await;
         Ok(Some(last))
     }
 
     pub fn delta(&self, host: &str, sid: String, delta: Delta) {
-        let ours = self.state.lock().unwrap().sessions.get(&sid).is_some_and(|r| r.host == host);
-        if ours {
-            self.announce(Some(&sid.clone()), UiFrame::Delta { sid, delta });
+        let ours = self.state.lock().unwrap().sessions.get(&sid).filter(|r| r.host == host).map(|r| r.owner.clone());
+        if let Some(owner) = ours {
+            self.announce(owner, Some(&sid.clone()), UiFrame::Delta { sid, delta });
         }
     }
 
@@ -473,8 +558,9 @@ impl Fleet {
         if let Err(e) = db::delete_session(&self.db, sid).await {
             return Reply::error(500, format!("{e:#}"));
         }
+        let owner = self.owner_of_session(sid);
         self.state.lock().unwrap().sessions.remove(sid);
-        self.announce(None, UiFrame::SessionRemoved { sid: sid.into() });
+        self.announce(owner, None, UiFrame::SessionRemoved { sid: sid.into() });
         self.bus.notify(sid).await;
         self.bus.drop_session(sid).await;
         Reply::ok(serde_json::json!({ "ok": true, "session_id": sid, "purged": true }))
@@ -559,7 +645,7 @@ impl Fleet {
 }
 
 fn host_view(h: &HostState) -> HostView {
-    HostView { connected: h.conn.is_some(), last_seen_at: h.last_seen_at.clone(), info: h.info.clone() }
+    HostView { connected: h.conn.is_some(), last_seen_at: h.last_seen_at.clone(), owner: h.owner.clone(), info: h.info.clone() }
 }
 
 /// Host names are URL path segments and keys in other people's scripts.
@@ -615,7 +701,7 @@ mod tests {
 
     #[test]
     fn time_and_reason_follow_the_work() {
-        let mut row = Row { host: "box".into(), info: SessionInfo::default(), fold: Fold::default(), last_seq: 0, lost_at: None };
+        let mut row = Row { host: "box".into(), owner: None, info: SessionInfo::default(), fold: Fold::default(), last_seq: 0, lost_at: None };
         let step = |row: &mut Row, kind: &str| {
             row.last_seq += 1;
             let ts = format!("T{}", row.last_seq);
@@ -739,6 +825,78 @@ mod tests {
         assert!(a.frames.try_recv().is_err(), "a second viewer changes nothing");
         f.watch("s1", false);
         assert_eq!(a.frames.recv().await, Some(ServerFrame::Watch { sid: "s1".into(), on: false }));
+    }
+
+    fn grant(host: &str, owner: &str) -> ClientGrant {
+        ClientGrant { host: Some(host.into()), owner: Some(owner.into()) }
+    }
+
+    #[tokio::test]
+    async fn a_granted_name_wins_and_replaces_a_stale_connection() {
+        let (f, db) = fleet().await;
+        let a = f.connect_as(hello("i1", &["s1"]), &grant("ann-box", "ann")).await.ok().unwrap();
+        assert!(f.host("box").is_none(), "the box's own idea of its name does not count");
+        let h = f.host("ann-box").unwrap();
+        assert_eq!((h.info.host.as_str(), h.owner.as_deref()), ("ann-box", Some("ann")));
+        assert_eq!(f.session("s1").unwrap().owner.as_deref(), Some("ann"));
+        // Same name granted again from a fresh state directory: that is the box.
+        let b = f.connect_as(hello("i2", &[]), &grant("ann-box", "ann")).await.ok().unwrap();
+        assert!(f.ingest("ann-box", a.conn, "s1", vec![]).await.is_err(), "the old connection no longer speaks");
+        f.disconnected("ann-box", b.conn).await;
+        let f = Fleet::load(db).await.unwrap();
+        assert_eq!(f.host("ann-box").unwrap().owner.as_deref(), Some("ann"), "the owner survives a restart");
+        assert_eq!(f.session("s1").unwrap().owner.as_deref(), Some("ann"));
+    }
+
+    #[tokio::test]
+    async fn owners_see_their_own() {
+        let (f, _db) = fleet().await;
+        f.connect_as(hello("i1", &["s1"]), &grant("a", "ann")).await.ok().unwrap();
+        f.connect_as(hello("i2", &["s2"]), &grant("b", "bob")).await.ok().unwrap();
+        let (ann, all) = (Principal::owner("ann"), Principal::all("root"));
+        let names = |v: Vec<HostView>| v.into_iter().map(|h| h.info.host).collect::<Vec<_>>();
+        assert_eq!(names(f.hosts_for(&ann)), ["a"]);
+        assert_eq!(names(f.hosts_for(&all)), ["a", "b"]);
+        assert_eq!(f.sessions_for(None, &ann).iter().map(|s| s.info.session_id.as_str()).collect::<Vec<_>>(), ["s1"]);
+        assert!(f.sees_session(&ann, "s1") && !f.sees_session(&ann, "s2") && !f.sees_session(&ann, "nope"));
+        assert!(f.sees_host(&ann, "a") && !f.sees_host(&ann, "b") && !f.sees_host(&ann, "nope"));
+    }
+
+    #[tokio::test]
+    async fn a_name_with_a_new_owner_starts_clean() {
+        let (f, db) = fleet().await;
+        let mut news = f.subscribe();
+        let a = f.connect_as(hello("i1", &["s1"]), &grant("x", "ann")).await.ok().unwrap();
+        f.ingest("x", a.conn, "s1", vec![ev(1, "user_prompt", json!({}))]).await.unwrap();
+        f.disconnected("x", a.conn).await;
+        // The box was deleted; bob's new box got its name.
+        f.connect_as(hello("i2", &[]), &grant("x", "bob")).await.ok().unwrap();
+        assert!(f.session("s1").is_none());
+        assert!(db::events_after(&db, "s1", db::View::All, 0, 10).await.unwrap().is_empty(), "ann's transcript is gone");
+        assert_eq!(f.host("x").unwrap().owner.as_deref(), Some("bob"));
+        // Only ann's dashboards hear that her things went away.
+        let mut removed = Vec::new();
+        while let Ok(b) = news.try_recv() {
+            if matches!(&*b.frame, UiFrame::SessionRemoved { .. } | UiFrame::HostRemoved { .. }) {
+                removed.push(b.owner.clone());
+            }
+        }
+        assert_eq!(removed, [Some("ann".to_string()), Some("ann".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn a_session_never_moves_to_another_owner() {
+        let (f, _db) = fleet().await;
+        let a = f.connect_as(hello("i1", &["s1"]), &grant("a", "ann")).await.ok().unwrap();
+        f.disconnected("a", a.conn).await;
+        // bob's box claims ann's session id (it copied her state directory).
+        let b = f.connect_as(hello("i1", &["s1"]), &grant("b", "bob")).await.ok().unwrap();
+        assert!(b.have.is_empty());
+        let s1 = f.session("s1").unwrap();
+        assert_eq!((s1.host.as_str(), s1.owner.as_deref()), ("a", Some("ann")));
+        // Her own box under another name takes it along, as before.
+        f.connect_as(hello("i1", &["s1"]), &grant("a2", "ann")).await.ok().unwrap();
+        assert_eq!(f.session("s1").unwrap().host, "a2");
     }
 
     #[tokio::test]

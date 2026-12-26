@@ -2,7 +2,7 @@
 
 [tools]
 # Builds the dashboard. (The registry's plain "trunk" is another program.)
-"ubi:trunk-rs/trunk" = "0.22.2"
+"github:trunk-rs/trunk" = "0.22.2"
 
 [tasks.setup]
 description = "Install what the dashboard build needs"

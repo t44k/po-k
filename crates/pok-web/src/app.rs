@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use crate::notify::Notifier;
 use crate::transcript::Events;
+use crate::util::{base_path, setting};
 use crate::view::files::{ignore_stray_drops, Picked};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -339,7 +340,7 @@ impl App {
     // ---- login ----
 
     pub async fn login(self, token: String) -> Result<(), String> {
-        let req = Request::post("/ui/login").json(&json!({ "token": token })).map_err(|e| e.to_string())?;
+        let req = Request::post("ui/login").json(&json!({ "token": token })).map_err(|e| e.to_string())?;
         let resp = req.send().await.map_err(|_| "The server does not answer".to_string())?;
         if !resp.ok() {
             let body: Value = resp.json().await.unwrap_or_default();
@@ -353,7 +354,7 @@ impl App {
     }
 
     pub async fn logout(self) {
-        let _ = Request::post("/ui/logout").send().await;
+        let _ = Request::post("ui/logout").send().await;
         let _ = window().location().reload();
     }
 
@@ -371,11 +372,18 @@ impl App {
             let mut pause = 500;
             loop {
                 // A refused WebSocket tells a page nothing, so ask first.
-                let who: Option<Value> = match Request::get("/ui/session").send().await {
+                let who: Option<Value> = match Request::get("ui/session").send().await {
                     Ok(r) if r.ok() => r.json().await.ok(),
+                    // A program that embeds po-k may answer for it.
+                    Ok(r) if r.status() == 401 => Some(json!({ "logged_in": false })),
                     _ => None,
                 };
-                if who.as_ref().is_some_and(|w| w["logged_in"] == false) {
+                if let Some(who) = who.as_ref().filter(|w| w["logged_in"] == false) {
+                    // Signing in happens elsewhere: go there.
+                    if let Some(url) = setting("pok-login").or_else(|| who["login_url"].as_str().map(str::to_string)) {
+                        let _ = window().location().assign(&url);
+                        return;
+                    }
                     self.link.set(Link::LoggedOut);
                     return;
                 }
@@ -401,7 +409,8 @@ impl App {
     async fn session(self, mut kicked: &mut futures::future::Fuse<oneshot::Receiver<()>>) -> bool {
         let loc = window().location();
         let scheme = if loc.protocol().as_deref() == Ok("https:") { "wss" } else { "ws" };
-        let Ok(ws) = WebSocket::open(&format!("{scheme}://{}{UI_WS_PATH}", loc.host().unwrap_or_default())) else { return false };
+        let url = format!("{scheme}://{}{}{}", loc.host().unwrap_or_default(), base_path(), UI_WS_PATH.trim_start_matches('/'));
+        let Ok(ws) = WebSocket::open(&url) else { return false };
         let (mut sink, stream) = ws.split();
         let mut stream = stream.fuse();
         let (tx, mut requests) = mpsc::unbounded::<UiRequest>();

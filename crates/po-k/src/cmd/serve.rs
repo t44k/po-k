@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use crate::config;
 use crate::defaults;
-use crate::server::{db, http, notify, AppState};
+use crate::server::{db, http, AppState};
 
 #[derive(Debug, ClapArgs)]
 pub struct Args {
@@ -64,7 +64,7 @@ pub async fn run(args: Args) -> Result<()> {
     let state = AppState::new(token, cfg, db).await?;
     state.start_background().await;
     if !state.config.server.notify_url.trim().is_empty() {
-        notify::spawn(state.fleet.clone(), state.config.server.notify_url.trim())?;
+        state.notify_to(state.config.server.notify_url.trim())?;
     }
 
     let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("binding {addr}"))?;

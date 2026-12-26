@@ -141,7 +141,7 @@ async fn deliver_one(state: &AppState, n: &NotificationRow) -> bool {
 /// Spawn the delivery loop. Wakes on `hub.delivery_wake` (instant push) and
 /// otherwise re-checks every `DELIVERY_TICK` so backoff expiries, replays and
 /// restarts still drain.
-pub fn spawn(state: AppState) {
+pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             // Arm the waiter BEFORE the pass so a row enqueued mid-pass still
@@ -155,7 +155,7 @@ pub fn spawn(state: AppState) {
             }
             let _ = tokio::time::timeout(defaults::DELIVERY_TICK, wake).await;
         }
-    });
+    })
 }
 
 #[cfg(test)]

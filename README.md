@@ -181,6 +181,44 @@ client:
 Server and clients must be the same version; a different one is refused with a
 message that names both.
 
+## Embedding
+
+Another Rust program can run the server inside its own, under a path prefix,
+with its own idea of who is who. zirzen (a dev-box server) does: its
+boxes run a po-k client each, and its users see the sessions of their own
+boxes at `/pok/`.
+
+```rust
+let pok = po_k::server::start(po_k::server::Options {
+    db: "/var/lib/me/pok.db".into(),   // a file of its own
+    auth: Arc::new(MyAuth),            // impl po_k::auth::Auth
+    notify_url: None,                  // one ntfy topic hears every session
+    client_hint: Some("Boxes connect by themselves.".into()),
+    client_recheck: None,              // ask still_valid every minute
+}).await?;
+let app = my_router.nest_service("/pok", pok.router());
+// … and on shutdown: pok.shutdown().await
+```
+
+`Auth` answers four questions, from the request head:
+
+- `api`: who calls the HTTP API, as a `Principal` with a `Scope`: `All`, or
+  `Owner(name)` for somebody who sees only the boxes of that owner. The others
+  answer 404; watches, webhooks and notifications answer 403.
+- `dashboard`: who opens the dashboard. `login_url` sends a browser that is
+  not signed in to your own sign-in page instead of the token form.
+- `client`: which name and owner a connecting box gets (`ClientGrant`). A box
+  cannot pick another's name, and when a name changes owner, what the old
+  owner's box left is deleted.
+- `still_valid`: asked every minute while a box is connected; `false` lets it
+  go.
+
+`TokenAuth` is the standalone behaviour. Clients connect with
+`link::run_until_mismatch`, which returns when the server runs another version,
+so a program that updates its binary in place can start again as the new one.
+The dashboard is built by Trunk; a build of po-k as a dependency finds it
+through `POK_WEB_DIST` (else `crates/pok-web/dist`).
+
 ## Code
 
 - `crates/pok-proto` — frames, events and the status rules, shared by server,
@@ -191,6 +229,11 @@ message that names both.
 
 `mise run test` runs everything; the tests start no real Claude.
 `crates/po-k/tests/fixtures/stream/` holds recorded `claude -p` traffic.
+
+## Upgrading from 0.15
+
+Replace the binary on the server and on every box. The database gains an
+`owner` column by itself. Nothing changes for a standalone server.
 
 ## Upgrading from 0.14
 

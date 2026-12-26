@@ -36,8 +36,12 @@ const BATCH_BYTES: usize = 1024 * 1024;
 
 /// `po-k serve` did not let us in.
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-struct Refused(String);
+#[error("{text}")]
+struct Refused {
+    text: String,
+    /// Because it runs another version of po-k (or of the protocol).
+    mismatch: bool,
+}
 
 /// Turn what a person types (`box`, `box:13658`, `http://…`, `wss://…/pok`)
 /// into the WebSocket URL.
@@ -65,6 +69,17 @@ pub fn ws_url(server: &str) -> Result<String> {
 
 /// Stay connected until the future is dropped.
 pub async fn run(client: Arc<Client>, url: String, token: String) {
+    run_inner(client, url, token, false).await;
+}
+
+/// Like [`run`], but returns the server's words as soon as it turns this
+/// client away for running another version of po-k. A program that can be
+/// updated in place starts again, as the newer build.
+pub async fn run_until_mismatch(client: Arc<Client>, url: String, token: String) -> String {
+    run_inner(client, url, token, true).await.unwrap_or_default()
+}
+
+async fn run_inner(client: Arc<Client>, url: String, token: String, stop_on_mismatch: bool) -> Option<String> {
     let mut backoff = Duration::from_secs(1);
     loop {
         let started = Instant::now();
@@ -81,6 +96,9 @@ pub async fn run(client: Arc<Client>, url: String, token: String) {
             }
             Err(e) if e.is::<Refused>() => {
                 tracing::error!(%url, error = %e, "the server refused this client");
+                if let Some(r) = e.downcast_ref::<Refused>().filter(|r| r.mismatch && stop_on_mismatch) {
+                    return Some(r.text.clone());
+                }
                 REFUSED_BACKOFF
             }
             Err(e) => {
@@ -150,7 +168,7 @@ async fn connect(client: &Arc<Client>, url: &str, token: &str) -> Result<()> {
             let error = serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| v["error"].as_str().map(str::to_string));
             let text = format!("HTTP {status}: {}", error.unwrap_or(body));
             if status.is_client_error() {
-                return Err(Refused(text).into());
+                return Err(Refused { text, mismatch: status == 409 }.into());
             }
             anyhow::bail!(text)
         }
@@ -177,7 +195,10 @@ async fn connect(client: &Arc<Client>, url: &str, token: &str) -> Result<()> {
                     Some(Ok(_)) => continue,
                 };
                 match serde_json::from_str(&text).context("unreadable frame from the server")? {
-                    ServerFrame::Refused { error } => return Err(Refused(error).into()),
+                    ServerFrame::Refused { error } => {
+                        let mismatch = error.starts_with("protocol mismatch");
+                        return Err(Refused { text: error, mismatch }.into());
+                    }
                     ServerFrame::Welcome { have } => {
                         welcome = true;
                         client.uplink.welcomed();

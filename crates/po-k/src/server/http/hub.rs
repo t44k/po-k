@@ -4,7 +4,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, RawQuery, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use pok_proto::{Command, CreateRequest, Reply};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -15,6 +15,7 @@ use tower::ServiceExt;
 
 use super::body::PokJson;
 use super::{adapt, sessions, Resp};
+use crate::auth::Principal;
 use crate::defaults;
 use crate::server::hub::store::{self, HostDefaults, WebhookTarget};
 use crate::server::hub::{watcher, webhook};
@@ -176,9 +177,9 @@ async fn host_json(state: &AppState, host: &str) -> Result<Value, Resp> {
     Ok(v)
 }
 
-pub async fn list_hosts(State(state): State<AppState>) -> Resp {
+pub async fn list_hosts(State(state): State<AppState>, Extension(who): Extension<Principal>) -> Resp {
     let mut out = Vec::new();
-    for h in state.fleet.hosts() {
+    for h in state.fleet.hosts_for(&who) {
         match host_json(&state, &h.info.host).await {
             Ok(v) => out.push(v),
             Err(e) => return e,
@@ -187,10 +188,10 @@ pub async fn list_hosts(State(state): State<AppState>) -> Resp {
     (StatusCode::OK, Json(json!(out)))
 }
 
-pub async fn get_host(State(state): State<AppState>, Path(host): Path<String>) -> Resp {
+pub async fn get_host(State(state): State<AppState>, Extension(who): Extension<Principal>, Path(host): Path<String>) -> Resp {
     match host_json(&state, &host).await {
         Ok(mut v) => {
-            v["sessions"] = sessions::list_body(&state, Some(&host), None);
+            v["sessions"] = sessions::list_body(&state, &who, Some(&host), None);
             (StatusCode::OK, Json(v))
         }
         Err(e) => e,
@@ -199,7 +200,7 @@ pub async fn get_host(State(state): State<AppState>, Path(host): Path<String>) -
 
 /// Check that a box is there and remember what watches on it should use.
 /// Boxes connect by themselves; this does not dial anything.
-pub async fn connect(State(state): State<AppState>, PokJson(body): PokJson<ConnectBody>) -> Resp {
+pub async fn connect(State(state): State<AppState>, Extension(who): Extension<Principal>, PokJson(body): PokJson<ConnectBody>) -> Resp {
     let webhook = match validate_webhook(body.webhook) {
         Ok(w) => w,
         Err(e) => return e,
@@ -219,7 +220,7 @@ pub async fn connect(State(state): State<AppState>, PokJson(body): PokJson<Conne
     if let Err(e) = store::set_host(&state.db, &host, webhook.as_ref(), &body.meta).await {
         return internal(e);
     }
-    get_host(State(state), Path(host)).await
+    get_host(State(state), Extension(who), Path(host)).await
 }
 
 /// Forget a box's defaults and stop its watches. If it is offline, forget the
@@ -253,11 +254,11 @@ pub async fn dirs(State(state): State<AppState>, Path(host): Path<String>, Query
     adapt(state.fleet.command(&host, Command::ListDir { path }).await)
 }
 
-pub async fn list_sessions(State(state): State<AppState>, Path(host): Path<String>, RawQuery(q): RawQuery) -> Resp {
+pub async fn list_sessions(State(state): State<AppState>, Extension(who): Extension<Principal>, Path(host): Path<String>, RawQuery(q): RawQuery) -> Resp {
     if state.fleet.host(&host).is_none() {
         return unknown_host(&state, &host);
     }
-    (StatusCode::OK, Json(sessions::list_body(&state, Some(&host), q.as_deref())))
+    (StatusCode::OK, Json(sessions::list_body(&state, &who, Some(&host), q.as_deref())))
 }
 
 /// Any `/sessions/{id}/...` route, addressed through the box it runs on.
@@ -276,7 +277,11 @@ pub async fn scoped(State(state): State<AppState>, Path((host, rest)): Path<(Str
         Err(e) => return err(StatusCode::BAD_REQUEST, format!("bad path: {e}")).into_response(),
     }
     // The outer route's path parameters would be added to the inner ones.
+    let who = req.extensions().get::<Principal>().cloned();
     req.extensions_mut().clear();
+    if let Some(who) = who {
+        req.extensions_mut().insert(who);
+    }
     static SESSIONS: OnceLock<axum::Router<AppState>> = OnceLock::new();
     let router = SESSIONS.get_or_init(|| super::routes_where(|r| r.path.starts_with("/sessions/"))).clone();
     router.fallback(super::not_found).with_state(state).oneshot(req).await.into_response()
@@ -336,9 +341,20 @@ fn extract_wake(body: &mut Bytes, host: &str, defaults_: &HostDefaults) -> Resul
 }
 
 /// Create a session on a box. `wake` / `webhook` / `meta` also start a watch.
-pub async fn create(State(state): State<AppState>, Path(host): Path<String>, mut body: Bytes) -> Resp {
+pub async fn create(State(state): State<AppState>, Extension(who): Extension<Principal>, Path(host): Path<String>, mut body: Bytes) -> Resp {
     if state.fleet.host(&host).is_none() {
         return unknown_host(&state, &host);
+    }
+    // A watch is a webhook the server calls with a secret it reads itself:
+    // not for somebody who sees only their own boxes.
+    if !who.sees_all() {
+        let asks = serde_json::from_slice::<Value>(&body).ok().and_then(|v| {
+            let o = v.as_object()?;
+            ["wake", "webhook", "meta", "ack_timeout_secs"].into_iter().find(|k| o.get(*k).is_some_and(|v| !v.is_null() && *v != json!(false)))
+        });
+        if let Some(key) = asks {
+            return err(StatusCode::FORBIDDEN, format!("`{key}` starts a watch, and watches are not available to you here; use /sessions/{{id}}/wait"));
+        }
     }
     let host_defaults = match store::get_host(&state.db, &host).await {
         Ok(d) => d,

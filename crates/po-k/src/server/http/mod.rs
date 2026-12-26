@@ -1,21 +1,26 @@
 //! HTTP router assembly.
 //!
 //! `/health`, `/help` and `/docs` are public, the dashboard has its own login
-//! ([`super::ui`]); everything else is behind `require_bearer`. The API route
-//! list lives in [`routes::ROUTES`], which also feeds `GET /docs`, so the two
-//! cannot drift.
+//! ([`super::ui`]), boxes their own door ([`super::client_ws`]); everything
+//! else asks [`crate::auth::Auth::api`]. The API route list lives in
+//! [`routes::ROUTES`], which also feeds `GET /docs`, so the two cannot drift.
+//!
+//! Somebody who sees only some boxes ([`crate::auth::Scope::Owner`]) gets 404
+//! for the others and their sessions, as if they did not exist, and 403 for
+//! watches and notifications, which are not about one box ([`scope_guard`]).
 
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, OriginalUri, Path, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
-use axum::middleware;
-use axum::response::{IntoResponse, Response};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post, MethodRouter};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use pok_proto::Reply;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 use super::{client_ws, ui, AppState};
-use crate::auth::require_bearer;
+use crate::auth::{require_api, Principal};
 
 pub mod body;
 pub mod docs;
@@ -46,29 +51,77 @@ pub(crate) fn routes_where(want: fn(&routes::RouteDoc) -> bool) -> Router<AppSta
 
 pub fn router(state: AppState) -> Router {
     let protected = routes_where(|r| r.auth)
-        .route(pok_proto::CLIENT_WS_PATH, get(client_ws::handler))
         // Files come as base64 inside JSON; axum's default is 2 MB.
         .layer(DefaultBodyLimit::max(MAX_BODY))
-        .route_layer(middleware::from_fn_with_state(state.token.clone(), require_bearer));
-    // The dashboard authenticates with its own cookie, see `ui`.
-    let dashboard = Router::new()
+        .route_layer(middleware::from_fn_with_state(state.clone(), scope_guard))
+        .route_layer(middleware::from_fn_with_state(state.auth.clone(), require_api));
+    // The dashboard authenticates with its own cookie, see `ui`; boxes in
+    // `client_ws`.
+    let own_doors = Router::new()
+        .route(pok_proto::CLIENT_WS_PATH, get(client_ws::handler))
         .route(pok_proto::UI_WS_PATH, get(ui::ws))
         .route("/ui/login", post(ui::login))
         .route("/ui/logout", post(ui::logout))
         .route("/ui/session", get(ui::whoami));
     routes_where(|r| !r.auth)
         .merge(protected)
-        .merge(dashboard)
+        .merge(own_doors)
         .fallback(fallback)
         .layer(middleware::from_fn(crate::version::enforce))
         .layer(middleware::from_fn(reqlog::log))
         .with_state(state)
 }
 
+/// Keeps a principal that sees only some boxes to those boxes. Runs after
+/// routing, so it knows the route and its parameters.
+async fn scope_guard(
+    State(state): State<AppState>,
+    Extension(who): Extension<Principal>,
+    params: Option<Path<HashMap<String, String>>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if who.sees_all() {
+        return next.run(req).await;
+    }
+    // The path below any prefix this router is mounted under. (`MatchedPath`
+    // would include the prefix.)
+    let path = req.uri().path();
+    let under = |root: &str| path == root || path.starts_with(&format!("{root}/"));
+    let whole_fleet = under("/watches") || under("/notifications") || (path == "/hosts" && req.method() == Method::POST);
+    if whole_fleet {
+        let error = "watches, webhooks and notifications are not available to you here; `wait` and the event streams are";
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": error }))).into_response();
+    }
+    let params = params.map(|Path(p)| p).unwrap_or_default();
+    if let Some(host) = params.get("host") {
+        if !state.fleet.sees_host(&who, host) {
+            return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("host {host:?} is unknown") }))).into_response();
+        }
+    }
+    let sid = params.get("id").cloned().or_else(|| params.get("rest").and_then(|r| r.split('/').next()).map(str::to_string));
+    if let Some(sid) = sid {
+        if !state.fleet.sees_session(&who, &sid) {
+            return (StatusCode::NOT_FOUND, Json(super::query::not_found(&sid).body)).into_response();
+        }
+    }
+    next.run(req).await
+}
+
 /// Dashboard files, else a 404 that helps.
-async fn fallback(method: Method, uri: Uri, headers: HeaderMap) -> Response {
+async fn fallback(State(state): State<AppState>, method: Method, uri: Uri, OriginalUri(original): OriginalUri, headers: HeaderMap) -> Response {
     if matches!(method, Method::GET | Method::HEAD) {
-        if let Some(r) = ui::asset(&uri, &headers).await {
+        // Mounted under a prefix and asked for the prefix itself: the page's
+        // relative links need the slash.
+        let asked = original.path();
+        if uri.path() == "/" && !asked.ends_with('/') {
+            let to = match original.query() {
+                Some(q) => format!("{asked}/?{q}"),
+                None => format!("{asked}/"),
+            };
+            return Redirect::permanent(&to).into_response();
+        }
+        if let Some(r) = ui::asset(&state, &uri, &headers).await {
             return r;
         }
     }

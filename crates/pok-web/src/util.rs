@@ -3,6 +3,22 @@
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
+/// A setting the server put into the page as `<meta name=… content=…>`.
+pub fn setting(name: &str) -> Option<String> {
+    let el = window().document()?.query_selector(&format!("meta[name=\"{name}\"]")).ok()??;
+    el.get_attribute("content").filter(|v| !v.is_empty())
+}
+
+/// The directory the page is served from, with its slash: `/`, or `/pok/`
+/// when another program mounts po-k there. Requests are relative to it.
+pub fn base_path() -> String {
+    let path = window().location().pathname().unwrap_or_default();
+    match path.rfind('/') {
+        Some(i) => path[..=i].to_string(),
+        None => "/".into(),
+    }
+}
+
 /// `14:05`, or `12 Mar, 14:05` when it was not today. Local time.
 pub fn when(ts: &str) -> String {
     let d = js_sys::Date::new(&ts.into());

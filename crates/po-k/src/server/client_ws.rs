@@ -2,13 +2,14 @@
 //! frames and `client/link.rs` for the other end.
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
-use axum::response::Response;
+use axum::extract::{FromRequestParts, Request, State};
+use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, StreamExt};
 use pok_proto::{ClientFrame, ServerFrame, MAX_FRAME_BYTES, PROTO_VERSION};
 use std::time::Duration;
 
 use super::AppState;
+use crate::auth::ClientGrant;
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
 const PING_EVERY: Duration = Duration::from_secs(15);
@@ -19,15 +20,29 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// per second is not worth waiting for.
 const SLOWEST: u64 = 100 * 1024;
 
-pub async fn handler(State(state): State<AppState>, ws: WebSocketUpgrade) -> Response {
-    ws.max_message_size(MAX_FRAME_BYTES).max_frame_size(MAX_FRAME_BYTES).on_upgrade(move |ws| run(state, ws))
+/// Who the box is gets decided before the WebSocket is accepted, from the
+/// request that asks for it.
+pub async fn handler(State(state): State<AppState>, req: Request) -> Response {
+    let (mut parts, _) = req.into_parts();
+    let grant = match state.auth.client(&parts) {
+        Ok(g) => g,
+        Err(denied) => {
+            tracing::warn!(error = %denied.error, "client not let in");
+            return denied.into_response();
+        }
+    };
+    let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
+        Ok(ws) => ws,
+        Err(e) => return e.into_response(),
+    };
+    ws.max_message_size(MAX_FRAME_BYTES).max_frame_size(MAX_FRAME_BYTES).on_upgrade(move |ws| run(state, ws, grant))
 }
 
 fn text(frame: &ServerFrame) -> Message {
     Message::Text(serde_json::to_string(frame).expect("frame").into())
 }
 
-async fn run(state: AppState, mut ws: WebSocket) {
+async fn run(state: AppState, mut ws: WebSocket, grant: ClientGrant) {
     let hello = match tokio::time::timeout(HELLO_TIMEOUT, ws.recv()).await {
         Ok(Some(Ok(Message::Text(t)))) => match serde_json::from_str(&t) {
             Ok(ClientFrame::Hello(h)) if h.proto == PROTO_VERSION => *h,
@@ -39,8 +54,8 @@ async fn run(state: AppState, mut ws: WebSocket) {
         },
         _ => return,
     };
-    let host = hello.info.host.clone();
-    let accepted = match state.fleet.connect(hello).await {
+    let host = grant.host.clone().unwrap_or_else(|| hello.info.host.clone());
+    let accepted = match state.fleet.connect_as(hello, &grant).await {
         Ok(a) => a,
         Err(error) => {
             tracing::warn!(%host, %error, "client refused");
@@ -79,9 +94,20 @@ async fn run(state: AppState, mut ws: WebSocket) {
     });
     tokio::pin!(writer);
 
+    let mut recheck = tokio::time::interval(state.client_recheck);
+    recheck.tick().await;
     let why = loop {
         let m = tokio::select! {
             _ = &mut writer => break "writer ended".to_string(),
+            _ = recheck.tick() => {
+                if !state.auth.still_valid(&grant) {
+                    // The writer may be busy; this goes past it.
+                    let _ = ack_tx.send(ServerFrame::Refused { error: "this box is no longer let in".into() });
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    break "no longer let in".to_string();
+                }
+                continue;
+            }
             m = tokio::time::timeout(DEAD_AFTER, stream.next()) => m,
         };
         let t = match m {

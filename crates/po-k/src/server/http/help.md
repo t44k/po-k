@@ -12,6 +12,11 @@ defaults).
 - **Auth** — every route except `GET /health`, `GET /help`, `GET /docs` needs
   `Authorization: Bearer <token>`. One token for the whole fleet
   (`~/.config/po-k/auth.token`).
+- **Inside another program** — a program that embeds po-k (under a prefix such
+  as `/pok`) decides who you are, and may show you only your own boxes. The
+  others then answer `404` as if they did not exist, sessions included, and
+  `POST /hosts`, `/watches`, `/notifications` and `wake`/`webhook`/`meta` on
+  create answer `403`: `/wait` and the event streams take their place.
 - **Bodies** — JSON; `Content-Type` is not required. Bad fields give
   `400 {"error": "..."}` naming the field.
 - **Boxes** — a box is known by the name its client reports: its host name in

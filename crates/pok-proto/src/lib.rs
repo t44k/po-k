@@ -367,6 +367,10 @@ pub struct SessionView {
 pub struct HostView {
     pub connected: bool,
     pub last_seen_at: Option<String>,
+    /// Whose box it is, where the server knows owners (an embedding program
+    /// says so when the box connects).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     #[serde(flatten)]
     pub info: HostInfo,
 }

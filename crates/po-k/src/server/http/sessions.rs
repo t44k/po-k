@@ -3,6 +3,7 @@
 //! session lives on (`/hosts/{host}/sessions/...`, see `hub::scoped`).
 
 use axum::extract::{Path, RawQuery, State};
+use axum::Extension;
 use axum::http::StatusCode;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -17,6 +18,7 @@ use std::time::Duration;
 
 use super::body::PokJson;
 use super::{adapt, params, Resp};
+use crate::auth::Principal;
 use crate::server::db::View;
 use crate::server::{query, AppState};
 
@@ -72,15 +74,15 @@ pub struct ModeBody {
     pub mode: String,
 }
 
-/// Live sessions; `all=1` includes ended ones.
-pub fn list_body(state: &AppState, host: Option<&str>, q: Option<&str>) -> Value {
+/// Live sessions this principal may see; `all=1` includes ended ones.
+pub fn list_body(state: &AppState, who: &Principal, host: Option<&str>, q: Option<&str>) -> Value {
     let all = params::flag(q.unwrap_or(""), "all");
-    let rows: Vec<_> = state.fleet.sessions(host).into_iter().filter(|s| all || s.status != Status::Ended).collect();
+    let rows: Vec<_> = state.fleet.sessions_for(host, who).into_iter().filter(|s| all || s.status != Status::Ended).collect();
     json!(rows)
 }
 
-pub async fn list(State(state): State<AppState>, RawQuery(q): RawQuery) -> Resp {
-    adapt(Reply::ok(list_body(&state, None, q.as_deref())))
+pub async fn list(State(state): State<AppState>, Extension(who): Extension<Principal>, RawQuery(q): RawQuery) -> Resp {
+    adapt(Reply::ok(list_body(&state, &who, None, q.as_deref())))
 }
 
 pub async fn detail(State(state): State<AppState>, Path(sid): Path<String>) -> Resp {

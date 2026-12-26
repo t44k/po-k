@@ -55,7 +55,10 @@ pub fn Sidebar() -> impl IntoView {
                 </Show>
                 <div>
                     <span class="quiet">"v"{app.version}</span>
-                    <button class="link" on:click=move |_| spawn_local(app.logout())>"Log out"</button>
+                    // Signed in elsewhere: signing out is done there too.
+                    <Show when=|| crate::util::setting("pok-login").is_none()>
+                        <button class="link" on:click=move |_| spawn_local(app.logout())>"Log out"</button>
+                    </Show>
                 </div>
             </footer>
         </nav>

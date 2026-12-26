@@ -47,15 +47,14 @@ impl Ntfy {
 }
 
 /// Start sending to `url`.
-pub fn spawn(fleet: Fleet, url: &str) -> Result<()> {
+pub fn spawn(fleet: Fleet, url: &str) -> Result<tokio::task::JoinHandle<()>> {
     let url: reqwest::Url = url.parse().context("server.notify_url is not a URL")?;
     if !matches!(url.scheme(), "http" | "https") {
         anyhow::bail!("server.notify_url has to start with http:// or https://");
     }
     tracing::info!(host = url.host_str(), "sending a notification whenever a session stops");
     let http = reqwest::Client::builder().timeout(TIMEOUT).build()?;
-    tokio::spawn(run(fleet, Ntfy { url, http }));
-    Ok(())
+    Ok(tokio::spawn(run(fleet, Ntfy { url, http })))
 }
 
 async fn run(fleet: Fleet, ntfy: Ntfy) {

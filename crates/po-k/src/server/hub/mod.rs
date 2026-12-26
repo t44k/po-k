@@ -69,6 +69,13 @@ impl Hub {
         }
     }
 
+    /// Stop every watcher (the server is shutting down).
+    pub async fn abort_all(&self) {
+        for (_, h) in self.tasks.lock().await.drain() {
+            h.abort();
+        }
+    }
+
     pub async fn forget_task(&self, id: &str) {
         self.tasks.lock().await.remove(id);
     }
