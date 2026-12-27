@@ -72,6 +72,7 @@ pub static ROUTES: &[RouteDoc] = &[
     RouteDoc { method: "POST", path: "/sessions/{id}/permission_mode", auth: true, summary: "switch the permission mode", query: &[], body: Some("set_permission_mode"), response: "{ok, permission_mode}", mount: || post(sessions::set_permission_mode) },
     RouteDoc { method: "POST", path: "/sessions/{id}/permission_requests/{req_id}", auth: true, summary: "answer a permission_request or user_question event", query: &[], body: Some("answer"), response: "{ok, request_id} | 404", mount: || post(sessions::answer) },
     RouteDoc { method: "POST", path: "/sessions/{id}/files", auth: true, summary: "drop a file into <cwd>/.po-k-inbox/ without telling Claude", query: &[], body: Some("upload_file"), response: "{ok, path, bytes}", mount: || post(sessions::upload) },
+    RouteDoc { method: "GET", path: "/sessions/{id}/images/{image_id}", auth: true, summary: "a picture of the conversation, by the `image_id` an event names: what a tool showed Claude, or a picture sent with a prompt", query: &[], body: None, response: "the image (image/png, image/jpeg, image/gif or image/webp) | 404", mount: || get(sessions::image) },
     RouteDoc { method: "GET", path: "/sessions/{id}/tasks/{task_id}", auth: true, summary: "look into a background task (the session lists them as `tasks`): what a command printed, or what an agent did", query: FROM_QUERY, body: None, response: "{task, text, events[], from, to, more}", mount: || get(sessions::task_output) },
     RouteDoc { method: "GET", path: "/sessions/{id}/events", auth: true, summary: "all events page (lifecycle, transcript, permissions, autopilot)", query: PAGE_QUERY, body: None, response: "{events[], next_cursor}", mount: || get(sessions::events) },
     RouteDoc { method: "GET", path: "/sessions/{id}/events/stream", auth: true, summary: "all events as Server-Sent Events", query: SINCE_QUERY, body: None, response: "text/event-stream", mount: || get(sessions::events_stream) },
@@ -111,6 +112,7 @@ mod tests {
         path.replace("{id}", "x")
             .replace("{req_id}", "r")
             .replace("{task_id}", "t")
+            .replace("{image_id}", "i")
             .replace("{host}", "h")
             .replace("{*rest}", "x/status")
     }

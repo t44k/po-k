@@ -271,12 +271,24 @@ pub fn tool_body(name: &str, input: &Value) -> Body {
     }
 }
 
-/// The text of a tool result: a string, or a list of content blocks.
+/// The id of a picture po-k kept, if this block is one.
+pub fn picture_id(block: &Value) -> Option<&str> {
+    block.get("image_id").and_then(Value::as_str).filter(|id| str_of(block, "type") == "image" && pok_proto::is_image_id(id))
+}
+
+/// The pictures in a tool result, see `GET /sessions/{id}/images/{image_id}`.
+pub fn pictures(content: &Value) -> Vec<String> {
+    content.as_array().into_iter().flatten().filter_map(picture_id).map(str::to_string).collect()
+}
+
+/// The text of a tool result: a string, or a list of content blocks. Pictures
+/// that are shown as such are not in it.
 pub fn result_text(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
         Value::Array(blocks) => blocks
             .iter()
+            .filter(|b| picture_id(b).is_none())
             .map(|b| match str_of(b, "type") {
                 "text" => str_of(b, "text").to_string(),
                 "" => b.to_string(),
@@ -438,6 +450,20 @@ mod tests {
         assert_eq!(tool_summary("Bash", &json!({ "command": "ls\npwd" }), "/w"), "ls");
         assert_eq!(tool_summary("mcp__x__y", &json!({ "n": 1, "what": "é".repeat(200) }), "/w").chars().count(), 161);
         assert_eq!(result_text(&json!([{ "type": "text", "text": "a" }, { "type": "image" }])), "a\n[image]");
+    }
+
+    #[test]
+    fn kept_pictures_are_shown_and_not_named() {
+        let id = "c".repeat(64);
+        let content = json!([
+            { "type": "text", "text": "a screenshot" },
+            { "type": "image", "media_type": "image/png", "image_id": id, "bytes": 10 },
+            { "type": "image", "omitted": true, "media_type": "image/png" },
+            { "type": "image", "image_id": "../../ui/logout" },
+        ]);
+        assert_eq!(pictures(&content), [id]);
+        assert_eq!(result_text(&content), "a screenshot\n[image]\n[image]");
+        assert!(pictures(&json!("text")).is_empty());
     }
 
     #[test]

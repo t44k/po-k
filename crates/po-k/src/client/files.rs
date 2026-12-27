@@ -5,7 +5,7 @@
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use pok_proto::{Attachment, MAX_FILES_BYTES};
+use pok_proto::{image_type, Attachment, MAX_FILES_BYTES};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -22,17 +22,8 @@ pub struct Saved {
     pub bytes: usize,
     /// `(media type, base64)` if Claude can look at it directly.
     image: Option<(&'static str, String)>,
-}
-
-/// The image formats the API takes, by content: names and browsers lie.
-fn image_type(b: &[u8]) -> Option<&'static str> {
-    match b {
-        [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => Some("image/png"),
-        [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),
-        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Some("image/gif"),
-        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("image/webp"),
-        _ => None,
-    }
+    /// Where the conversation keeps a copy of the picture, see `images.rs`.
+    pub image_id: Option<String>,
 }
 
 /// The name becomes a path and a line in the prompt.
@@ -70,8 +61,9 @@ pub fn upload(cwd: &str, name: &str, content_base64: &str) -> Result<(PathBuf, u
 
 /// Save what came with a prompt. All or nothing is checked before the first
 /// file is written. Every pasted picture is called `image.png`, so a taken
-/// name gets a number instead of being replaced.
-pub fn save(cwd: &str, files: Vec<Attachment>) -> Result<Vec<Saved>, Refused> {
+/// name gets a number instead of being replaced. `keep` gets the pictures,
+/// for the transcript, and says under which id it keeps them.
+pub fn save(cwd: &str, files: Vec<Attachment>, mut keep: impl FnMut(&[u8]) -> Option<String>) -> Result<Vec<Saved>, Refused> {
     let mut decoded = Vec::new();
     let mut total = 0;
     for f in files {
@@ -88,7 +80,8 @@ pub fn save(cwd: &str, files: Vec<Attachment>) -> Result<Vec<Saved>, Refused> {
         .map(|(f, bytes)| {
             let (name, path) = create(cwd, &f.filename, &bytes).map_err(|e| (500, format!("saving {}: {e}", f.filename)))?;
             let image = image_type(&bytes).map(|t| (t, f.content_base64));
-            Ok(Saved { name, path, bytes: bytes.len(), image })
+            let image_id = image.as_ref().and_then(|_| keep(&bytes));
+            Ok(Saved { name, path, bytes: bytes.len(), image, image_id })
         })
         .collect()
 }
@@ -131,7 +124,16 @@ pub fn content(text: &str, files: &[Saved]) -> Value {
 
 /// What the event log keeps: where they are, not what is in them.
 pub fn for_event(files: &[Saved]) -> Value {
-    files.iter().map(|f| json!({ "name": f.name, "path": f.path, "bytes": f.bytes, "image": f.image.is_some() })).collect()
+    files
+        .iter()
+        .map(|f| {
+            let mut e = json!({ "name": f.name, "path": f.path, "bytes": f.bytes, "image": f.image.is_some() });
+            if let Some(id) = &f.image_id {
+                e["image_id"] = json!(id);
+            }
+            e
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -150,7 +152,7 @@ mod tests {
         let cwd = dir.path().to_str().unwrap();
         for bad in ["", ".", "..", "a/b", "../x", "a\\b", "a\nb", "a\0"] {
             assert_eq!(upload(cwd, bad, "aGk=").unwrap_err().0, 400, "{bad:?}");
-            assert_eq!(save(cwd, vec![file(bad, b"hi")]).unwrap_err().0, 400, "{bad:?}");
+            assert_eq!(save(cwd, vec![file(bad, b"hi")], |_| None).unwrap_err().0, 400, "{bad:?}");
         }
         assert_eq!(upload(cwd, "a.txt", "%%").unwrap_err().0, 400);
         assert!(!dir.path().join(INBOX).exists(), "nothing is written for a refused file");
@@ -164,7 +166,7 @@ mod tests {
     fn pasted_pictures_do_not_replace_each_other() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().to_str().unwrap();
-        let names = |files| save(cwd, files).unwrap().into_iter().map(|s| s.name).collect::<Vec<_>>();
+        let names = |files| save(cwd, files, |_| None).unwrap().into_iter().map(|s| s.name).collect::<Vec<_>>();
         assert_eq!(names(vec![file("image.png", PNG), file("image.png", b"2")]), ["image.png", "image-2.png"]);
         assert_eq!(names(vec![file("image.png", b"3"), file("Makefile", b""), file("Makefile", b"")]), ["image-3.png", "Makefile", "Makefile-2"]);
         assert_eq!(std::fs::read(dir.path().join(".po-k-inbox/image.png")).unwrap(), PNG);
@@ -176,7 +178,13 @@ mod tests {
         let cwd = dir.path().to_str().unwrap();
         assert_eq!(content("hi", &[]), json!("hi"));
         // A text file that calls itself a picture is not shown as one.
-        let saved = save(cwd, vec![file("data.csv", b"a,b"), file("shot.jpg", PNG), file("fake.png", b"text")]).unwrap();
+        let mut kept = Vec::new();
+        let keep = |b: &[u8]| {
+            kept.push(b.to_vec());
+            Some("id".to_string())
+        };
+        let saved = save(cwd, vec![file("data.csv", b"a,b"), file("shot.jpg", PNG), file("fake.png", b"text")], keep).unwrap();
+        assert_eq!(kept, [PNG], "only the picture is kept for the transcript");
         let c = content("look", &saved);
         let types: Vec<&str> = c.as_array().unwrap().iter().map(|b| b["type"].as_str().unwrap()).collect();
         assert_eq!(types, ["image", "text", "text"]);
@@ -187,6 +195,7 @@ mod tests {
         assert_eq!(content(" ", &saved).as_array().unwrap().len(), 2, "no empty text block");
         let e = for_event(&saved);
         assert_eq!((e[1]["name"].as_str(), e[1]["bytes"].as_u64(), e[1]["image"].as_bool()), (Some("shot.jpg"), Some(12), Some(true)));
+        assert_eq!((e[1]["image_id"].as_str(), e[0].get("image_id")), (Some("id"), None));
         assert!(!e.to_string().contains(&STANDARD.encode(PNG)));
     }
 
@@ -194,7 +203,7 @@ mod tests {
     fn too_much_is_refused_before_anything_is_written() {
         let dir = tempfile::tempdir().unwrap();
         let half = vec![0u8; MAX_FILES_BYTES / 2 + 1];
-        let r = save(dir.path().to_str().unwrap(), vec![file("a", &half), file("b", &half)]);
+        let r = save(dir.path().to_str().unwrap(), vec![file("a", &half), file("b", &half)], |_| None);
         assert_eq!(r.unwrap_err().0, 413);
         assert!(!dir.path().join(INBOX).exists());
     }

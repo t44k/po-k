@@ -540,6 +540,19 @@ impl Fleet {
         Ok(Some(last))
     }
 
+    /// A picture a box sent for one of its sessions, complete and checked.
+    pub async fn save_image(&self, host: &str, conn: u64, sid: &str, id: &str, media_type: &str, data: &[u8]) -> Result<()> {
+        let _w = self.write.lock().await;
+        if !self.speaks_for(host, conn) {
+            anyhow::bail!("connection was replaced");
+        }
+        if self.session(sid).is_none_or(|r| r.host != host) {
+            tracing::warn!(%host, sid, "a picture for a session that is not this box's");
+            return Ok(());
+        }
+        db::save_image(&self.db, sid, id, media_type, data).await
+    }
+
     pub fn delta(&self, host: &str, sid: String, delta: Delta) {
         let ours = self.state.lock().unwrap().sessions.get(&sid).filter(|r| r.host == host).map(|r| r.owner.clone());
         if let Some(owner) = ours {

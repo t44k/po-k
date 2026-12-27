@@ -9,7 +9,7 @@ use wasm_bindgen::{closure::Closure, JsCast};
 
 use crate::app::{app, now};
 use crate::markdown;
-use crate::transcript::{result_text, str_of, tool_body, tool_summary, Answered, Body, Item, Kind, Prompt, Tone};
+use crate::transcript::{pictures, result_text, str_of, tool_body, tool_summary, Answered, Body, Item, Kind, Prompt, Tone};
 use crate::util::{duration, size, when};
 use super::Elapsed;
 
@@ -21,19 +21,24 @@ struct Unfolded(StoredValue<HashSet<i64>>);
 #[derive(Clone, Copy)]
 struct Cwd(Memo<String>);
 
+/// The session the items belong to.
+#[derive(Clone)]
+struct Sid(String);
+
 /// What [`show`] needs around it.
-pub fn provide_items(cwd: Memo<String>) {
+pub fn provide_items(sid: String, cwd: Memo<String>) {
     provide_context(Unfolded(StoredValue::default()));
     provide_context(Cwd(cwd));
+    provide_context(Sid(sid));
 }
 
 /// Distance from the end that still counts as being there.
 const NEAR: i32 = 60;
 
 #[component]
-pub fn Transcript(items: Memo<Vec<Item>>, status: Memo<Option<Status>>, since: Memo<Option<String>>, cwd: Memo<String>) -> impl IntoView {
+pub fn Transcript(sid: String, items: Memo<Vec<Item>>, status: Memo<Option<Status>>, since: Memo<Option<String>>, cwd: Memo<String>) -> impl IntoView {
     let app = app();
-    provide_items(cwd);
+    provide_items(sid, cwd);
     let node = NodeRef::<Div>::new();
     let at_end = RwSignal::new(true);
     let last_top = StoredValue::new(0);
@@ -83,6 +88,10 @@ pub fn Transcript(items: Memo<Vec<Item>>, status: Memo<Option<Status>>, since: M
         });
         if let Ok(observer) = web_sys::ResizeObserver::new(resized.as_ref().unchecked_ref()) {
             observer.observe(&n);
+            // The content grows by itself too, when a picture has loaded.
+            if let Some(thread) = n.first_element_child() {
+                observer.observe(&thread);
+            }
             let kept = StoredValue::new_local((observer, resized));
             on_cleanup(move || {
                 let _ = kept.try_with_value(|(observer, _)| observer.disconnect());
@@ -176,10 +185,13 @@ pub fn show(item: Item) -> AnyView {
                 Prompt::Lost => "item prompt lost",
             };
             let text = item.str("text").to_string();
-            let files = item.ev.payload["files"].as_array().cloned().unwrap_or_default();
+            let (images, files): (Vec<Value>, Vec<Value>) =
+                item.ev.payload["files"].as_array().cloned().unwrap_or_default().into_iter().partition(|f| f["image_id"].as_str().is_some_and(pok_proto::is_image_id));
+            let images: Vec<(String, String)> = images.iter().map(|f| (str_of(f, "image_id").to_string(), str_of(f, "name").to_string())).collect();
             view! {
                 <div class=class>
                     {(!text.trim().is_empty()).then(|| view! { <p class="said">{text}</p> })}
+                    {(!images.is_empty()).then(|| view! { <Pictures images /> })}
                     {(!files.is_empty()).then(|| view! {
                         <ul class="chips">{files.iter().map(|f| view! {
                             <li class="chip" title=str_of(f, "path").to_string()>
@@ -212,6 +224,27 @@ pub fn show(item: Item) -> AnyView {
             let ms = item.ev.payload.get("duration_ms").and_then(Value::as_f64);
             view! { <p class="item turn-end">{time}{ms.map(|ms| format!(" · took {}", duration(ms)))}</p> }.into_any()
         }
+    }
+}
+
+/// Pictures of the conversation, `(image id, name)`, small. Each opens in full.
+#[component]
+fn Pictures(images: Vec<(String, String)>) -> impl IntoView {
+    let Sid(sid) = expect_context();
+    let sid: String = js_sys::encode_uri_component(&sid).into();
+    view! {
+        <div class="pictures">
+            {images.into_iter().map(|(id, name)| {
+                let src = format!("ui/images/{sid}/{id}");
+                let href = src.clone();
+                let label = if name.is_empty() { "Open the picture".to_string() } else { format!("Open {name}") };
+                view! {
+                    <a href=href target="_blank" rel="noopener" title=label>
+                        <img src=src alt=name loading="lazy" />
+                    </a>
+                }
+            }).collect_view()}
+        </div>
     }
 }
 
@@ -262,6 +295,8 @@ fn tool(item: Item) -> impl IntoView {
         _ => None,
     };
     let steps = children.len();
+    let shown = result.as_ref().map(|r| pictures(&r.payload["content"])).unwrap_or_default();
+    let has_pictures = !shown.is_empty();
     let head = view! {
         <span class="tool-name">{name.clone()}</span>
         <span class="summary">{summary}</span>
@@ -276,7 +311,7 @@ fn tool(item: Item) -> impl IntoView {
                 <BodyView body=tool_body(&name, &input) />
                 {(!children.is_empty()).then(|| view! { <div class="thread inner">{children.iter().cloned().map(show).collect_view()}</div> })}
                 {output.map(|o| if o.trim().is_empty() {
-                    view! { <p class="quiet">"No output"</p> }.into_any()
+                    (!has_pictures).then(|| view! { <p class="quiet">"No output"</p> }).into_any()
                 } else {
                     view! { <pre class="output">{o}</pre> }.into_any()
                 })}
@@ -284,7 +319,13 @@ fn tool(item: Item) -> impl IntoView {
         }
         .into_any()
     };
-    view! { <div class="item tool" class:failed=failed><Fold seq=item.seq head body /></div> }
+    let images: Vec<(String, String)> = shown.into_iter().map(|id| (id, String::new())).collect();
+    view! {
+        <div class="item tool" class:failed=failed>
+            <Fold seq=item.seq head body />
+            {has_pictures.then(|| view! { <Pictures images /> })}
+        </div>
+    }
 }
 
 /// A request in the conversation. Open ones are answered in the dock below.

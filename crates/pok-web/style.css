@@ -186,6 +186,12 @@ progress { width: 5rem; accent-color: var(--accent); }
 .ins { color: var(--ins); }
 .del { color: var(--del); }
 .inner { margin: 0; gap: 0.5rem; }
+/* Pictures of the conversation: what a tool showed Claude, what was sent. */
+.pictures { display: flex; flex-wrap: wrap; gap: 0.5rem; min-width: 0; padding: 0.25rem 0; }
+.pictures a { display: block; max-width: 100%; line-height: 0; border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; background: var(--sunken); }
+.pictures a:hover { border-color: var(--silk); }
+.pictures img { display: block; max-width: 100%; max-height: 16rem; min-width: 2.5rem; min-height: 2.5rem; width: auto; height: auto; object-fit: contain; }
+.prompt .said + .pictures { margin-top: 0.375rem; }
 
 /* Background tasks. */
 .tasks { flex: 0 1 27rem; min-width: 0; display: flex; flex-direction: column; border-left: 1px solid var(--line); background: var(--bg); }

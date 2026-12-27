@@ -18,9 +18,9 @@ use super::autopilot::Decision;
 use super::log::EventLog;
 use super::process::{self, FromClaude, Process};
 use super::spec::SessionSpec;
-use super::stream::{Out, Projector, TurnSummary};
+use super::stream::{self, Out, Projector, TurnSummary};
 use super::uplink::Uplink;
-use super::{files, tasks};
+use super::{files, images, tasks};
 use crate::util::now_epoch;
 
 pub type ReplyTx = oneshot::Sender<Reply>;
@@ -336,6 +336,8 @@ impl Actor {
             match out {
                 Out::Delta(d) => self.uplink.delta(&self.spec.session_id, d),
                 Out::Event(kind, p) => {
+                    let dir = &self.shared.dir;
+                    let p = stream::pictures(p, &mut |bytes| images::keep(dir, bytes));
                     match kind {
                         kinds::USER_PROMPT if !self.spec.has_transcript => {
                             self.spec.has_transcript = true;
@@ -587,7 +589,8 @@ impl Actor {
         if text.trim().is_empty() && attached.is_empty() {
             return Reply::error(400, "text is empty");
         }
-        let saved = match files::save(&self.spec.request.cwd, attached) {
+        let dir = &self.shared.dir;
+        let saved = match files::save(&self.spec.request.cwd, attached, |bytes| images::keep(dir, bytes)) {
             Ok(s) => s,
             Err((status, e)) => return Reply::error(status, e),
         };

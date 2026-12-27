@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
-use super::stream::{Out, Projector};
+use super::stream::{pictures, Out, Projector};
 use crate::util::{iso, now_iso};
 
 /// Finished tasks to remember per session.
@@ -228,7 +228,8 @@ fn message(proj: &mut Projector, m: &Value) -> Vec<(String, Value)> {
         ("user" | "assistant", Value::Array(_)) => proj
             .on_message(&json!({ "type": m["type"], "message": { "content": content } }))
             .into_iter()
-            .filter_map(|o| if let Out::Event(kind, p) = o { Some((kind.to_string(), p)) } else { None })
+            // Only the conversation keeps pictures.
+            .filter_map(|o| if let Out::Event(kind, p) = o { Some((kind.to_string(), pictures(p, &mut |_| None))) } else { None })
             .collect(),
         _ => vec![],
     }

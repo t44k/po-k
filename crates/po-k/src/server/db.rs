@@ -34,6 +34,13 @@ CREATE TABLE IF NOT EXISTS events (
     PRIMARY KEY (sid, seq)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS events_by_kind ON events (sid, kind, seq);
+CREATE TABLE IF NOT EXISTS images (
+    sid        TEXT NOT NULL,
+    id         TEXT NOT NULL,
+    media_type TEXT NOT NULL,
+    data       BLOB NOT NULL,
+    PRIMARY KEY (sid, id)
+);
 CREATE TABLE IF NOT EXISTS clients (
     host         TEXT PRIMARY KEY,
     info         TEXT NOT NULL,
@@ -148,6 +155,7 @@ pub async fn save_session(db: &Db, row: &Row, events: &[Event]) -> Result<()> {
 pub async fn delete_session(db: &Db, sid: &str) -> Result<()> {
     let mut tx = db.begin().await?;
     sqlx::query("DELETE FROM events WHERE sid = ?1").bind(sid).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM images WHERE sid = ?1").bind(sid).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM sessions WHERE sid = ?1").bind(sid).execute(&mut *tx).await?;
     tx.commit().await.context("deleting session")
 }
@@ -216,4 +224,25 @@ pub async fn latest_of_kind(db: &Db, sid: &str, kind: &str) -> Result<Option<Eve
         .fetch_optional(db)
         .await?;
     Ok(row.map(Event::from))
+}
+
+// ---- pictures ----
+
+/// Keep a picture of a session's conversation. The id is its hash, so one
+/// that is there already is the same.
+pub async fn save_image(db: &Db, sid: &str, id: &str, media_type: &str, data: &[u8]) -> Result<()> {
+    sqlx::query("INSERT OR IGNORE INTO images (sid, id, media_type, data) VALUES (?1, ?2, ?3, ?4)")
+        .bind(sid)
+        .bind(id)
+        .bind(media_type)
+        .bind(data)
+        .execute(db)
+        .await
+        .context("storing a picture")?;
+    Ok(())
+}
+
+/// `(media type, bytes)`
+pub async fn image(db: &Db, sid: &str, id: &str) -> Result<Option<(String, Vec<u8>)>> {
+    sqlx::query_as("SELECT media_type, data FROM images WHERE sid = ?1 AND id = ?2").bind(sid).bind(id).fetch_optional(db).await.context("reading a picture")
 }

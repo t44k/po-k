@@ -57,7 +57,7 @@ fn Open(session: Memo<Option<SessionView>>) -> impl IntoView {
             <Header session online />
             <div class="beside">
                 <DropArea files class="talk">
-                    <Transcript items status since cwd />
+                    <Transcript sid=sid.get_value() items status since cwd />
                     <div class="dock">
                         <Show when=move || online.get()>
                             <For each=move || open.get() key=|i| i.seq let:item>

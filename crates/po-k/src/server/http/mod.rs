@@ -62,7 +62,8 @@ pub fn router(state: AppState) -> Router {
         .route(pok_proto::UI_WS_PATH, get(ui::ws))
         .route("/ui/login", post(ui::login))
         .route("/ui/logout", post(ui::logout))
-        .route("/ui/session", get(ui::whoami));
+        .route("/ui/session", get(ui::whoami))
+        .route("/ui/images/{sid}/{image_id}", get(ui::image));
     routes_where(|r| !r.auth)
         .merge(protected)
         .merge(own_doors)

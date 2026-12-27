@@ -16,8 +16,13 @@
 //!   - A finished background task starts a turn nobody prompted.
 //!   - Local commands (`set_model`) also replay a user message; its uuid is not
 //!     one of ours.
+//!
+//! Pictures leave here whole; whoever stores an event passes it through
+//! [`pictures`] first.
 
-use pok_proto::{kinds, Delta};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use pok_proto::{image_type, kinds, Delta};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 
@@ -427,15 +432,47 @@ fn clip_str(s: &str) -> std::borrow::Cow<'_, str> {
     format!("{}\n[… {} more bytes not stored by po-k]", &s[..end], s.len() - end).into()
 }
 
-/// Cut long strings and drop embedded images, at any depth.
+/// Cut long strings and drop embedded documents, at any depth. Pictures stay
+/// whole, for [`pictures`].
 fn clip(v: Value) -> Value {
     match v {
         Value::String(s) if s.len() > MAX_TEXT => Value::String(clip_str(&s).into_owned()),
         Value::Array(a) => Value::Array(a.into_iter().map(clip).collect()),
-        Value::Object(o) if matches!(o.get("type").and_then(Value::as_str), Some("image" | "document")) && o.contains_key("source") => {
-            json!({ "type": o["type"], "omitted": true, "media_type": o["source"].get("media_type") })
-        }
+        Value::Object(o) if picture(&o).is_some() => Value::Object(o),
+        Value::Object(o) if matches!(o.get("type").and_then(Value::as_str), Some("image" | "document")) && o.contains_key("source") => omitted(&o),
         Value::Object(o) => Value::Object(o.into_iter().map(|(k, v)| (k, clip(v))).collect()),
+        other => other,
+    }
+}
+
+fn omitted(o: &Map<String, Value>) -> Value {
+    json!({ "type": o["type"], "omitted": true, "media_type": o["source"].get("media_type") })
+}
+
+/// The base64 of a picture as the API carries it:
+/// `{type: image, source: {type: base64, media_type, data}}`.
+fn picture(o: &Map<String, Value>) -> Option<&str> {
+    let source = o.get("source")?;
+    (o.get("type")? == "image" && source.get("type")? == "base64").then(|| source.get("data")?.as_str()).flatten()
+}
+
+/// Replace every picture in an event, at any depth. `keep` stores its bytes
+/// and says under which id; a picture it keeps becomes
+/// `{type: image, media_type, image_id, bytes}`, any other
+/// `{type: image, omitted: true, media_type}`.
+pub fn pictures(v: Value, keep: &mut dyn FnMut(&[u8]) -> Option<String>) -> Value {
+    match v {
+        Value::Array(a) => Value::Array(a.into_iter().map(|v| pictures(v, keep)).collect()),
+        Value::Object(o) => match picture(&o) {
+            Some(data) => {
+                let bytes = STANDARD.decode(data).ok().filter(|b| image_type(b).is_some());
+                match bytes.and_then(|b| keep(&b).map(|id| (id, b))) {
+                    Some((id, b)) => json!({ "type": "image", "media_type": image_type(&b), "image_id": id, "bytes": b.len() }),
+                    None => omitted(&o),
+                }
+            }
+            None => Value::Object(o.into_iter().map(|(k, v)| (k, pictures(v, keep))).collect()),
+        },
         other => other,
     }
 }
@@ -660,10 +697,48 @@ mod tests {
     }
 
     #[test]
-    fn big_output_is_cut_and_images_are_dropped() {
+    fn big_output_is_cut_and_documents_are_dropped() {
         let long = "é".repeat(MAX_TEXT);
-        let v = clip(json!([{ "type": "text", "text": long }, { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AAAA" } }]));
+        let big = "A".repeat(MAX_TEXT * 2);
+        let image = json!({ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": big } });
+        let v = clip(json!([
+            { "type": "text", "text": long },
+            image,
+            { "type": "document", "source": { "type": "base64", "media_type": "application/pdf", "data": "AAAA" } },
+            { "type": "image", "source": { "type": "url", "url": "https://example.com/a.png" } },
+        ]));
         assert!(v[0]["text"].as_str().unwrap().len() < MAX_TEXT + 100);
-        assert_eq!(v[1], json!({ "type": "image", "omitted": true, "media_type": "image/png" }));
+        assert_eq!(v[1], image, "a picture stays whole, however large");
+        assert_eq!(v[2], json!({ "type": "document", "omitted": true, "media_type": "application/pdf" }));
+        assert_eq!(v[3], json!({ "type": "image", "omitted": true, "media_type": null }));
+    }
+
+    #[test]
+    fn pictures_become_references() {
+        let png = b"\x89PNG\r\n\x1a\nrest";
+        let block = |data: &str| json!({ "type": "image", "source": { "type": "base64", "media_type": "image/jpeg", "data": data } });
+        let event = json!({ "content": [
+            { "type": "text", "text": "a screenshot" },
+            block(&STANDARD.encode(png)),
+            { "type": "tool_result", "content": [block(&STANDARD.encode(png))] },
+            block(&STANDARD.encode("<svg/>")),
+            block("%%%"),
+        ] });
+        let mut kept = Vec::new();
+        let v = pictures(event, &mut |b| {
+            kept.push(b.to_vec());
+            Some("abc".into())
+        });
+        let c = &v["content"];
+        assert_eq!(c[0]["text"], "a screenshot");
+        // The bytes decide what it is, not what the block said.
+        assert_eq!(c[1], json!({ "type": "image", "media_type": "image/png", "image_id": "abc", "bytes": png.len() }));
+        assert_eq!(c[2]["content"][0], c[1], "at any depth");
+        assert_eq!(c[3], json!({ "type": "image", "omitted": true, "media_type": "image/jpeg" }));
+        assert_eq!(c[4], c[3]);
+        assert_eq!(kept, [png.to_vec(), png.to_vec()]);
+        // Nowhere to keep them: left out, as before.
+        let v = pictures(json!([block(&STANDARD.encode(png))]), &mut |_| None);
+        assert_eq!(v[0]["omitted"], true);
     }
 }

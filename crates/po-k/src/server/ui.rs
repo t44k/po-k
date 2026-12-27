@@ -14,7 +14,7 @@
 
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{FromRequestParts, OriginalUri, Request, State};
+use axum::extract::{FromRequestParts, OriginalUri, Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -90,6 +90,17 @@ pub async fn whoami(State(state): State<AppState>, req: Request) -> Json<Value> 
         "login_url": state.auth.login_url(),
         "version": crate::version::VERSION,
     }))
+}
+
+/// `GET /ui/images/{sid}/{image_id}`: a picture of a conversation this browser
+/// may see. Under `/ui`, so the login cookie comes along.
+pub async fn image(State(state): State<AppState>, Path((sid, id)): Path<(String, String)>, req: Request) -> Response {
+    let (parts, _) = req.into_parts();
+    match state.auth.dashboard(&parts) {
+        Err(denied) => denied.into_response(),
+        Ok(who) if !state.fleet.sees_session(&who, &sid) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
+        Ok(_) => super::http::sessions::image_response(&state, &sid, &id).await,
+    }
 }
 
 /// Does the request come from our own page? Browsers always send `Origin` on

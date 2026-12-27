@@ -166,7 +166,8 @@ answer to it. `410` when the session has ended.
 20 MB together (`413` above that); `text` may then be empty. The box saves them
 to `<cwd>/.po-k-inbox/` (a taken name gets a number) and tells Claude the paths,
 which the answer lists as `files`. PNG, JPEG, GIF and WebP images are also shown
-to Claude directly. Events name the files, but never contain them.
+to Claude directly. Events name the files, but never contain them; an image has
+an `image_id` there, see `GET /sessions/{id}/images/{image_id}`.
 
 ### `POST /sessions/{id}/interrupt`
 Stop the current turn. Ends an autopilot run.
@@ -244,6 +245,17 @@ A command has `text`, what it printed; an agent has `events`, its steps in the
 shape of session events. Without `?from=` you get the latest part; pass `to` as
 the next `from` to go on, at once if `more` is true. `404` unknown task, or its
 output is not known yet; `410` the output has been deleted; `502` box offline.
+
+### `GET /sessions/{id}/images/{image_id}`
+A picture of the conversation, as itself (`image/png`, `image/jpeg`,
+`image/gif` or `image/webp`). Events carry no image data, only ids: a
+`tool_result` whose tool showed Claude a picture (it read a PNG, took a
+screenshot) has `{"type": "image", "media_type": "image/png", "image_id":
+"<sha256>", "bytes": 48213}` in its `content`, and an image sent with a prompt
+has an `image_id` in the event's `files`. The id is the SHA-256 of the bytes, so
+the answer never changes and can be cached. Pictures above 20 MB, documents, and
+the steps of background agents stay out of the transcript: they are
+`{"type": "image", "omitted": true, "media_type": ...}`. `404` unknown id.
 
 ### `GET /sessions/{id}/messages/stream`
 ### `GET /sessions/{id}/events/stream`
@@ -399,11 +411,11 @@ Every event is `{seq, ts, kind, ...payload}`.
 |---|---|
 | `cc_started` | the session exists, with its settings |
 | `cc_init` | Claude Code's own report: model, tools, MCP servers, plugins, `api_key_source` |
-| `prompt_queued` | a prompt was handed to Claude Code (`source: autopilot` when po-k sent it; `files` that went with it: `[{name, path, bytes, image}]`) |
+| `prompt_queued` | a prompt was handed to Claude Code (`source: autopilot` when po-k sent it; `files` that went with it: `[{name, path, bytes, image, image_id?}]`) |
 | `user_prompt` | Claude picked the prompt up |
 | `turn_start` | Claude started a turn by itself, because a background task finished (`reason`) |
 | `assistant_message`, `thinking` | what Claude wrote |
-| `tool_use`, `tool_result` | a tool call and its result; `parent_tool_use_id` is set inside a subagent |
+| `tool_use`, `tool_result` | a tool call and its result; `parent_tool_use_id` is set inside a subagent; pictures in `content` are `image_id`s, see `GET /sessions/{id}/images/{image_id}` |
 | `permission_request`, `user_question` | Claude waits for an answer |
 | `permission_decision` | `behavior`: `allow`, `deny`, `cancelled` |
 | `permission_denied` | Claude Code itself refused a tool |

@@ -2,9 +2,11 @@
 //! lacks, then pass events up and commands down. Reconnects forever.
 
 use anyhow::{Context, Result};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use futures::{SinkExt, StreamExt};
-use pok_proto::{ClientFrame, Event, Hello, Reply, ServerFrame, CLIENT_WS_PATH, MAX_FRAME_BYTES, PROTO_VERSION};
-use std::collections::HashMap;
+use pok_proto::{ClientFrame, Event, Hello, Reply, ServerFrame, CLIENT_WS_PATH, IMAGE_PART_BYTES, MAX_FRAME_BYTES, PROTO_VERSION};
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -19,7 +21,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use super::uplink::Up;
-use super::Client;
+use super::{images, Client};
 use crate::version;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -27,6 +29,9 @@ const PING_EVERY: Duration = Duration::from_secs(15);
 /// No traffic at all (not even a pong) for this long means the line is dead.
 const DEAD_AFTER: Duration = Duration::from_secs(45);
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+/// On top of that, time for a large frame: slower than this many bytes per
+/// second is not worth waiting for.
+const SLOWEST: u64 = 100 * 1024;
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// Wait this long after a refusal that a retry will not fix by itself.
 const REFUSED_BACKOFF: Duration = Duration::from_secs(60);
@@ -181,7 +186,7 @@ async fn connect(client: &Arc<Client>, url: &str, token: &str) -> Result<()> {
     let hello = Hello { proto: PROTO_VERSION, instance: client.instance.clone(), info: client.info(), sessions: client.sessions() };
     send(&mut tx, &ClientFrame::Hello(Box::new(hello))).await?;
 
-    let mut cursors: HashMap<String, i64> = HashMap::new();
+    let mut sent = Sent::default();
     let mut welcome = false;
     let (reply_tx, mut replies) = mpsc::unbounded_channel::<(u64, Reply)>();
     let mut ping = tokio::time::interval(PING_EVERY);
@@ -203,14 +208,14 @@ async fn connect(client: &Arc<Client>, url: &str, token: &str) -> Result<()> {
                         welcome = true;
                         client.uplink.welcomed();
                         tracing::info!(%url, host = %client.info().host, sessions = client.sessions().len(), "connected");
-                        cursors = have.into_iter().collect();
+                        sent.cursors = have.into_iter().collect();
                         for s in client.sessions() {
                             let sid = &s.session_id;
-                            if let (Some(have), Some(shared)) = (cursors.get(sid), client.shared(sid)) {
+                            if let (Some(have), Some(shared)) = (sent.cursors.get(sid), client.shared(sid)) {
                                 shared.log.lock().unwrap().skip_to(*have);
                                 client.acked(sid, *have);
                             }
-                            send_events(client, &mut tx, &mut cursors, sid).await?;
+                            send_events(client, &mut tx, &mut sent, sid).await?;
                         }
                     }
                     ServerFrame::Ack { sid, seq } => client.acked(&sid, seq),
@@ -224,12 +229,12 @@ async fn connect(client: &Arc<Client>, url: &str, token: &str) -> Result<()> {
                     }
                 }
             }
-            up = client.uplink.next(), if welcome => forward(client, &mut tx, &mut cursors, up).await?,
+            up = client.uplink.next(), if welcome => forward(client, &mut tx, &mut sent, up).await?,
             Some((id, reply)) = replies.recv() => {
                 // What the command caused goes first: whoever sees the reply
                 // can rely on finding its events.
                 while let Some(up) = client.uplink.try_next() {
-                    forward(client, &mut tx, &mut cursors, up).await?;
+                    forward(client, &mut tx, &mut sent, up).await?;
                 }
                 send(&mut tx, &ClientFrame::Reply { id, reply }).await?;
             }
@@ -245,18 +250,28 @@ async fn connect(client: &Arc<Client>, url: &str, token: &str) -> Result<()> {
 
 type Tx = futures::stream::SplitSink<Ws, Message>;
 
+/// What this connection has sent.
+#[derive(Default)]
+struct Sent {
+    /// Per session: the last event.
+    cursors: HashMap<String, i64>,
+    /// `(sid, image id)`
+    images: HashSet<(String, String)>,
+}
+
 async fn send(tx: &mut Tx, frame: &ClientFrame) -> Result<()> {
     let text = serde_json::to_string(frame)?;
-    tokio::time::timeout(SEND_TIMEOUT, tx.send(Message::Text(text.into()))).await.context("send timed out")??;
+    let timeout = SEND_TIMEOUT + Duration::from_secs(text.len() as u64 / SLOWEST);
+    tokio::time::timeout(timeout, tx.send(Message::Text(text.into()))).await.context("send timed out")??;
     Ok(())
 }
 
-async fn forward(client: &Client, tx: &mut Tx, cursors: &mut HashMap<String, i64>, up: Up) -> Result<()> {
+async fn forward(client: &Client, tx: &mut Tx, sent: &mut Sent, up: Up) -> Result<()> {
     match up {
-        Up::Events(sid) => send_events(client, tx, cursors, &sid).await,
+        Up::Events(sid) => send_events(client, tx, sent, &sid).await,
         Up::Session(sid) => match client.shared(&sid) {
             Some(s) => {
-                cursors.entry(sid).or_insert(0);
+                sent.cursors.entry(sid).or_insert(0);
                 send(tx, &ClientFrame::Session { session: Box::new(s.info()) }).await
             }
             None => Ok(()),
@@ -271,24 +286,51 @@ async fn forward(client: &Client, tx: &mut Tx, cursors: &mut HashMap<String, i64
 /// on when the connection dropped.
 ///
 /// The server takes events only for sessions it has heard of, so one without
-/// a cursor on this connection is introduced first.
-async fn send_events(client: &Client, tx: &mut Tx, cursors: &mut HashMap<String, i64>, sid: &str) -> Result<()> {
+/// a cursor on this connection is introduced first. The pictures events refer
+/// to go before them.
+async fn send_events(client: &Client, tx: &mut Tx, sent: &mut Sent, sid: &str) -> Result<()> {
     let Some(shared) = client.shared(sid) else { return Ok(()) };
-    if !cursors.contains_key(sid) {
+    if !sent.cursors.contains_key(sid) {
         send(tx, &ClientFrame::Session { session: Box::new(shared.info()) }).await?;
     }
-    let cursor = cursors.entry(sid.to_string()).or_insert(0);
     loop {
-        let events = shared.log.lock().unwrap().since(*cursor, BATCH)?;
+        let cursor = *sent.cursors.entry(sid.to_string()).or_insert(0);
+        let events = shared.log.lock().unwrap().since(cursor, BATCH)?;
         if events.is_empty() {
             return Ok(());
         }
         for events in split_by_size(events) {
-            let last = events.last().map(|e| e.seq).unwrap_or(*cursor);
+            for id in events.iter().flat_map(|e| images::ids(&e.payload)) {
+                if sent.images.insert((sid.to_string(), id.clone())) {
+                    send_image(tx, &shared.dir, sid, &id).await?;
+                }
+            }
+            let last = events.last().map(|e| e.seq).unwrap_or(cursor);
             send(tx, &ClientFrame::Events { sid: sid.into(), events }).await?;
-            *cursor = last;
+            sent.cursors.insert(sid.to_string(), last);
         }
     }
+}
+
+async fn send_image(tx: &mut Tx, dir: &std::path::Path, sid: &str, id: &str) -> Result<()> {
+    let Some(bytes) = images::read(dir, id) else {
+        tracing::warn!(sid, image = id, "a picture of the conversation is missing");
+        return Ok(());
+    };
+    for (offset, part, last) in parts(&bytes) {
+        let frame = ClientFrame::Image { sid: sid.into(), id: id.into(), offset, data: STANDARD.encode(part), last };
+        send(tx, &frame).await?;
+    }
+    Ok(())
+}
+
+/// `(offset, bytes, last)`
+fn parts(bytes: &[u8]) -> impl Iterator<Item = (u64, &[u8], bool)> {
+    let n = bytes.len().div_ceil(IMAGE_PART_BYTES).max(1);
+    (0..n).map(move |i| {
+        let start = i * IMAGE_PART_BYTES;
+        (start as u64, &bytes[start..(start + IMAGE_PART_BYTES).min(bytes.len())], i + 1 == n)
+    })
 }
 
 fn split_by_size(events: Vec<Event>) -> Vec<Vec<Event>> {
@@ -328,6 +370,20 @@ mod tests {
         }
         assert!(ws_url("ftp://x").is_err());
         assert!(ws_url("  ").is_err());
+    }
+
+    #[test]
+    fn pictures_travel_in_parts() {
+        let bytes: Vec<u8> = (0..IMAGE_PART_BYTES * 2 + 5).map(|i| i as u8).collect();
+        let p: Vec<_> = parts(&bytes).collect();
+        assert_eq!(p.iter().map(|(o, b, l)| (*o, b.len(), *l)).collect::<Vec<_>>(), [
+            (0, IMAGE_PART_BYTES, false),
+            (IMAGE_PART_BYTES as u64, IMAGE_PART_BYTES, false),
+            (2 * IMAGE_PART_BYTES as u64, 5, true),
+        ]);
+        assert_eq!(p.iter().flat_map(|(_, b, _)| b.iter().copied()).collect::<Vec<_>>(), bytes);
+        assert_eq!(parts(b"small").map(|(o, b, l)| (o, b.len(), l)).collect::<Vec<_>>(), [(0, 5, true)]);
+        assert_eq!(parts(&[0; IMAGE_PART_BYTES]).count(), 1);
     }
 
     #[test]

@@ -10,6 +10,8 @@
 //!   `sleep <ms>`      a tool call of that length; can be interrupted
 //!   `background`      answer, go idle, then start a turn by itself
 //!   `see`             say what the message consisted of
+//!   `picture <n>`     a tool shows Claude a PNG: the signature and <n> bytes,
+//!                     see [`picture`]
 //!   `task <ms>`       a background command that prints a line every 50 ms
 //!   `fail`            end the turn with an API error
 //!   `crash`           print to stderr and exit 7
@@ -18,6 +20,7 @@
 //!
 //! "Transcripts" live in `<cwd>/.fake-claude/<session id>.json`.
 
+use base64::Engine;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -105,6 +108,11 @@ fn main() {
             _ => {}
         }
     }
+}
+
+/// What `picture <n>` shows Claude; the tests make the same.
+fn picture(n: usize) -> Vec<u8> {
+    b"\x89PNG\r\n\x1a\n".iter().copied().chain((0..n).map(|i| (i % 251) as u8)).collect()
 }
 
 fn say(v: Value) {
@@ -215,6 +223,13 @@ impl Fake {
                 interrupted = self.wait(None, Duration::from_millis(rest.parse().unwrap())).is_err_and(|i| i);
                 say(json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": "toolu_s", "content": "slept", "is_error": interrupted }] }, "parent_tool_use_id": null }));
                 said = "slept".into();
+            }
+            "picture" => {
+                let data = base64::engine::general_purpose::STANDARD.encode(picture(rest.parse().unwrap()));
+                say(json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": "toolu_p", "name": "Read", "input": { "file_path": "shot.png" } }] }, "parent_tool_use_id": null }));
+                let image = json!({ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": data } });
+                say(json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": "toolu_p", "content": [image] }] }, "parent_tool_use_id": null }));
+                said = "looked".into();
             }
             "see" => said = blocks.iter().map(|b| b["source"]["media_type"].as_str().or(b["text"].as_str()).unwrap_or("?")).collect::<Vec<_>>().join(" | "),
             "task" => {

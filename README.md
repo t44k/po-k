@@ -79,6 +79,10 @@ install it from, so that it finds `claude`; install again when that changes.
   together. They are saved to `.po-k-inbox/` in the session's directory, which
   git ignores. Claude sees PNG, JPEG, GIF and WebP images directly and reads the
   rest from there. po-k does not delete them.
+- **Pictures.** What a tool shows Claude, such as an image it reads or a
+  screenshot it takes, appears in the conversation, and so do the images you
+  send. Click one to open it in full. The server keeps them with the
+  transcript; the HTTP API has them at `GET /sessions/{id}/images/{image_id}`.
 - **Background tasks.** "Tasks" in a session lists the commands and agents that
   Claude runs in the background. Open one to follow what a command prints, or
   what an agent does. The start page lists those that are running anywhere.

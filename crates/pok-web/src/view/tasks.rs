@@ -102,8 +102,8 @@ pub fn Tasks(session: Memo<Option<SessionView>>) -> impl IntoView {
 fn Look(session: Memo<Option<SessionView>>, id: String, tasks: Memo<Vec<Task>>) -> impl IntoView {
     let app = app();
     let cwd = Memo::new(move |_| session.with(|s| s.as_ref().map(|s| s.info.cwd.clone())).unwrap_or_default());
-    provide_items(cwd);
     let (host, sid) = session.with_untracked(|s| s.as_ref().map(|s| (s.host.clone(), s.info.session_id.clone()))).unwrap_or_default();
+    provide_items(sid.clone(), cwd);
     let key = StoredValue::new(id.clone());
     let task = Memo::new(move |_| tasks.with(|t| t.iter().find(|t| t.id == key.get_value()).cloned()).unwrap_or_default());
     let agent = task.with_untracked(Task::is_agent);

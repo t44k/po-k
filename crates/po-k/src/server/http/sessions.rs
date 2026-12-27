@@ -2,9 +2,10 @@
 //! routes work for the whole fleet (`/sessions/...`) and under the box a
 //! session lives on (`/hosts/{host}/sessions/...`, see `hub::scoped`).
 
+use axum::body::Body;
 use axum::extract::{Path, RawQuery, State};
 use axum::Extension;
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -19,7 +20,7 @@ use std::time::Duration;
 use super::body::PokJson;
 use super::{adapt, params, Resp};
 use crate::auth::Principal;
-use crate::server::db::View;
+use crate::server::db::{self, View};
 use crate::server::{query, AppState};
 
 /// `POST /sessions/{id}/messages`
@@ -123,6 +124,31 @@ pub async fn clear(State(state): State<AppState>, Path(sid): Path<String>) -> Re
 
 pub async fn upload(State(state): State<AppState>, Path(sid): Path<String>, PokJson(b): PokJson<FileBody>) -> Resp {
     command(&state, &sid.clone(), Command::Upload { sid, filename: b.filename, content_base64: b.content_base64 }).await
+}
+
+/// `GET /sessions/{id}/images/{image_id}`
+pub async fn image(State(state): State<AppState>, Path((sid, id)): Path<(String, String)>) -> Response {
+    image_response(&state, &sid, &id).await
+}
+
+/// A picture of a conversation, as itself. Its id is its hash, so it never
+/// changes.
+pub async fn image_response(state: &AppState, sid: &str, id: &str) -> Response {
+    let found = match pok_proto::is_image_id(id) {
+        true => db::image(&state.db, sid, id).await,
+        false => Ok(None),
+    };
+    match found {
+        Ok(Some((media_type, data))) => Response::builder()
+            .header(header::CONTENT_TYPE, media_type)
+            .header(header::CACHE_CONTROL, "private, max-age=31536000, immutable")
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+            .header(header::CONTENT_SECURITY_POLICY, "default-src 'none'")
+            .body(Body::from(data))
+            .expect("response"),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": format!("image {id} not found in session {sid}") }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("{e:#}") }))).into_response(),
+    }
 }
 
 /// `GET /sessions/{id}/tasks/{task_id}?from=`

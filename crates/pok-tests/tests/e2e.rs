@@ -142,6 +142,18 @@ impl World {
         (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
     }
 
+    /// `(status, content type, body)`, with the token or a dashboard cookie.
+    async fn raw(&self, path: &str, cookie: Option<&str>) -> (u16, String, Vec<u8>) {
+        let mut req = self.http.get(format!("http://{}{path}", self.server.addr));
+        req = match cookie {
+            Some(c) => req.header("cookie", c),
+            None => req.bearer_auth(TOKEN),
+        };
+        let r = req.send().await.unwrap();
+        let kind = r.headers().get("content-type").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+        (r.status().as_u16(), kind, r.bytes().await.unwrap().to_vec())
+    }
+
     async fn get(&self, path: &str) -> Value {
         let (s, v) = self.call("GET", path, Value::Null).await;
         assert_eq!(s, 200, "GET {path}: {v}");
@@ -694,6 +706,60 @@ async fn files_reach_claude_and_the_box() {
     w.wait(&sid, v["cursor"].as_i64().unwrap(), "idle").await;
     let said = w.last(&sid, "stop").await["last_assistant_message"].as_str().unwrap().to_string();
     assert!(said.starts_with("picked this one\n\nAttached files") && said.ends_with("/tea.txt"), "{said}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pictures_reach_the_transcript() {
+    use base64::Engine;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    // What fake-claude's `picture <n>` shows. This one needs several parts.
+    let n = 2_000_000;
+    let shot: Vec<u8> = b"\x89PNG\r\n\x1a\n".iter().copied().chain((0..n).map(|i| (i % 251) as u8)).collect();
+    let w = World::new().await;
+    let sid = w.create(json!({})).await;
+    assert_eq!(w.ask(&sid, &format!("picture {n}")).await, "looked");
+
+    // The event names the picture; the server has it.
+    let block = w.last(&sid, "tool_result").await["content"][0].clone();
+    assert_eq!((block["type"].as_str(), block["media_type"].as_str(), block["bytes"].as_u64()), (Some("image"), Some("image/png"), Some(shot.len() as u64)), "{block}");
+    let id = block["image_id"].as_str().unwrap().to_string();
+    assert!(!json!(w.events(&sid).await).to_string().contains(&b64(&shot[..300])), "events carry ids, not pictures");
+    let png = |r: (u16, String, Vec<u8>)| (r.0, r.1, r.2.len());
+    let want = (200, "image/png".to_string(), shot.len());
+    assert_eq!(png(w.raw(&format!("/sessions/{sid}/images/{id}"), None).await), want);
+    assert_eq!(w.raw(&format!("/sessions/{sid}/images/{id}"), None).await.2, shot);
+    assert_eq!(png(w.raw(&format!("/hosts/box/sessions/{sid}/images/{id}"), None).await), want);
+    for path in [format!("/sessions/{sid}/images/{}", "0".repeat(64)), format!("/sessions/{sid}/images/nope"), format!("/sessions/other/images/{id}")] {
+        assert_eq!(w.raw(&path, None).await.0, 404, "{path}");
+    }
+    let anonymous = w.http.get(format!("http://{}/sessions/{sid}/images/{id}", w.server.addr)).send().await.unwrap();
+    assert_eq!(anonymous.status().as_u16(), 401);
+
+    // The dashboard fetches it with its cookie.
+    let origin = format!("http://{}", w.server.addr);
+    let login = w.http.post(format!("{origin}/ui/login")).header("origin", &origin).body(json!({ "token": TOKEN }).to_string()).send().await.unwrap();
+    let cookie = login.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+    assert_eq!(png(w.raw(&format!("/ui/images/{sid}/{id}"), Some(&cookie)).await), want);
+    assert_eq!(w.raw(&format!("/ui/images/{sid}/{id}"), Some("pok_ui=1.x")).await.0, 401);
+    assert_eq!(w.raw(&format!("/ui/images/other/{id}"), Some(&cookie)).await.0, 404);
+
+    // A picture sent with a prompt is there too.
+    let cat = b"\xff\xd8\xff\xe0 a cat";
+    let (s, v) = w.call("POST", &format!("/sessions/{sid}/messages"), json!({ "text": "see", "files": [{ "filename": "cat.jpg", "content_base64": b64(cat) }] })).await;
+    assert_eq!(s, 200, "{v}");
+    w.wait(&sid, v["cursor"].as_i64().unwrap(), "idle").await;
+    let file = w.last(&sid, "user_prompt").await["files"][0].clone();
+    let (s, kind, body) = w.raw(&format!("/sessions/{sid}/images/{}", file["image_id"].as_str().unwrap()), None).await;
+    assert_eq!((s, kind.as_str(), body.as_slice()), (200, "image/jpeg", cat.as_slice()), "{file}");
+
+    // They outlive the box's copy, and go with the transcript.
+    let w = w.restart_box().await;
+    assert_eq!(w.raw(&format!("/sessions/{sid}/images/{id}"), None).await.0, 200);
+    w.call("DELETE", &format!("/sessions/{sid}"), Value::Null).await;
+    eventually("the box to forget it", || async { (std::fs::read_dir(w.dir.path().join("state/sessions")).unwrap().count() == 0).then_some(()) }).await;
+    assert_eq!(w.raw(&format!("/sessions/{sid}/images/{id}"), None).await.0, 200);
+    assert_eq!(w.call("DELETE", &format!("/sessions/{sid}?purge=1"), Value::Null).await.0, 200);
+    assert_eq!(w.raw(&format!("/sessions/{sid}/images/{id}"), None).await.0, 404);
 }
 
 #[tokio::test(flavor = "multi_thread")]

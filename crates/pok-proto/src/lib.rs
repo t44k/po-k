@@ -26,7 +26,7 @@ pub use stopped::{one_line, Reason, Stopped};
 
 /// Bumped whenever a frame changes incompatibly. A client with another number
 /// is refused at connection time.
-pub const PROTO_VERSION: u32 = 1;
+pub const PROTO_VERSION: u32 = 2;
 /// Path of the client WebSocket on the server.
 pub const CLIENT_WS_PATH: &str = "/client";
 /// Path of the dashboard WebSocket on the server.
@@ -35,6 +35,30 @@ pub const UI_WS_PATH: &str = "/ui/ws";
 pub const MAX_FILES_BYTES: usize = 20 * 1024 * 1024;
 /// Largest frame on any of the WebSockets: the files above as base64, and room.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+/// Pictures in a conversation are kept up to this size; larger ones are left
+/// out of it.
+pub const MAX_IMAGE_BYTES: usize = MAX_FILES_BYTES;
+/// A picture goes from a box to the server in parts of this size, so no frame
+/// takes long on a slow line.
+pub const IMAGE_PART_BYTES: usize = 768 * 1024;
+
+/// The image formats the API takes, told by their first bytes: names and
+/// browsers lie.
+pub fn image_type(b: &[u8]) -> Option<&'static str> {
+    match b {
+        [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => Some("image/png"),
+        [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Some("image/gif"),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// Events refer to a picture by its `image_id`: the SHA-256 of its bytes, in
+/// 64 lowercase hex digits.
+pub fn is_image_id(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
 
 /// One entry of a session's ordered event log. `seq` starts at 1 and is
 /// assigned by the client that runs the session.
@@ -321,6 +345,17 @@ pub enum ClientFrame {
     Host { info: Box<HostInfo> },
     Session { session: Box<SessionInfo> },
     Events { sid: String, events: Vec<Event> },
+    /// Part of a picture that events of this session refer to by `image_id`,
+    /// sent before the first of them. The parts of one picture come one after
+    /// the other: `offset` counts bytes, `last` completes it.
+    Image {
+        sid: String,
+        id: String,
+        offset: u64,
+        /// Base64.
+        data: String,
+        last: bool,
+    },
     Delta { sid: String, delta: Delta },
     Reply { id: u64, reply: Reply },
 }
@@ -449,6 +484,18 @@ mod tests {
         assert_eq!(v["session_id"], "s");
         assert_eq!(v["status"], "idle");
         assert_eq!(v["host"], "box");
+    }
+
+    #[test]
+    fn images_are_told_by_content_and_ids_are_hashes() {
+        assert_eq!(image_type(b"\x89PNG\r\n\x1a\nrest"), Some("image/png"));
+        assert_eq!(image_type(b"RIFF1234WEBPVP8 "), Some("image/webp"));
+        assert_eq!(image_type(b"<svg xmlns="), None);
+        assert_eq!(image_type(b""), None);
+        assert!(is_image_id(&"0a".repeat(32)));
+        for bad in [String::new(), "../etc/passwd".into(), "0A".repeat(32), "0a".repeat(33), format!("{}/x", "0".repeat(62))] {
+            assert!(!is_image_id(&bad), "{bad:?}");
+        }
     }
 
     #[test]

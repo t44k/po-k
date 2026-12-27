@@ -14,6 +14,7 @@ use std::time::Duration;
 
 pub mod autopilot;
 pub mod files;
+pub mod images;
 pub mod link;
 pub mod log;
 pub mod presets;
