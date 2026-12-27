@@ -1,8 +1,8 @@
-//! `po-k` — run Claude Code sessions on any of your machines from one place.
+//! `po-k` — run Claude Code and Grok Build sessions on any of your machines from one place.
 //!
 //!   - [`server`]: `po-k serve`, the dashboard, the HTTP API and the database;
 //!   - [`client`]: bare `po-k`, which connects a box to the server and drives
-//!     `claude -p` over its stream-json protocol;
+//!     `claude -p` over its stream-json protocol, or `grok agent stdio` over ACP;
 //!   - [`cmd`]: the command line, including `po-k mcp` for agents.
 
 pub mod auth;

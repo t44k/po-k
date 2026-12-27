@@ -1,8 +1,9 @@
 # po-k HTTP API
 
 `po-k serve` is the server: this API, the dashboard, and the place every box
-connects to. It runs no Claude itself. On each box the client (`po-k`) connects
-to the server and runs Claude Code sessions as `claude -p` child processes.
+connects to. It runs no agent itself. On each box the client (`po-k`) connects
+to the server and runs Claude Code sessions as `claude -p` child processes, or
+Grok Build sessions as `grok agent stdio`.
 `GET /docs` is the machine-readable twin of this page (routes, JSON Schemas,
 defaults).
 
@@ -51,9 +52,10 @@ vocabularies, cursor rules, the webhook contract and a quickstart.
 ## Boxes
 
 ### `GET /hosts`
-`[{host, connected, last_seen_at, version, claude_version, claude_error, auth, models, profiles, webhook, meta, active_watches}]`.
+`[{host, connected, last_seen_at, version, claude_version, claude_error, auth, models, grok_version, grok_error, grok_auth, grok_models, profiles, webhook, meta, active_watches}]`.
 `auth` says what Claude is billed to (`subscription`, or an API key).
 `claude_error` is set when `claude` cannot be started there.
+`grok_error` is set when `grok` cannot be started there.
 
 ### `POST /hosts`
 ```json
@@ -84,8 +86,9 @@ Named create presets of that box, see *Profiles*.
 ## Sessions
 
 ### `POST /hosts/{host}/sessions`
-Start Claude Code in a directory on that box. Nothing is preconfigured: the
-request carries everything, and only `cwd` is required.
+Start Claude Code or Grok Build in a directory on that box. Nothing is
+preconfigured: the request carries everything, and only `cwd` is required.
+`"backend": "grok"` starts Grok Build; the default is Claude Code.
 
 ```json
 {
@@ -107,7 +110,8 @@ request carries everything, and only `cwd` is required.
   "slash_commands": false,                      // true allows skills and /commands in prompts
   "permission_timeout_secs": 300,               // deny unanswered requests; default: wait for an answer
   "profile": "research",                        // preset for the fields left unset here
-  "autopilot": {"max_rounds": 24, "max_hours": 8}
+  "autopilot": {"max_rounds": 24, "max_hours": 8},
+  "backend": "claude"                           // or "grok"
 }
 ```
 
@@ -133,9 +137,10 @@ when the status last changed. `stopped` says why the session is not working
 `ended`) with one line about it; `null` while it is. `tasks` are its background
 tasks, see `GET /sessions/{id}/tasks/{task_id}`.
 
-`running` says whether a `claude` process is up. A stopped session is not over:
-its next prompt resumes it. `cc_session_id` is Claude Code's own id; to take the
-session over in a terminal, run `claude --resume <cc_session_id>` in its `cwd`.
+`running` says whether the agent process is up. A stopped session is not over:
+its next prompt resumes it. `cc_session_id` is the agent's own id; to take the
+session over in a terminal, run `claude --resume <cc_session_id>` or
+`grok --resume <cc_session_id>` in its `cwd`.
 
 ### `GET /sessions`
 Live sessions of every box; `?all=1` includes ended ones.

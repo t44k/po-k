@@ -30,11 +30,12 @@ pub struct Client {
     pub server_url: String,
     pub name: String,
     pub claude: String,
+    pub grok: String,
 }
 
 impl Default for Client {
     fn default() -> Self {
-        Self { server_url: String::new(), name: String::new(), claude: "claude".into() }
+        Self { server_url: String::new(), name: String::new(), claude: "claude".into(), grok: "grok".into() }
     }
 }
 
@@ -134,7 +135,7 @@ mod tests {
         let cfg: Config = serde_yaml::from_str(skeleton_yaml()).unwrap();
         assert_eq!(cfg.server.bind, "0.0.0.0:13658");
         assert_eq!(cfg.auth.bearer_token_file, "~/.config/po-k/auth.token");
-        assert_eq!((cfg.client.server_url.as_str(), cfg.client.claude.as_str()), ("", "claude"));
+        assert_eq!((cfg.client.server_url.as_str(), cfg.client.claude.as_str(), cfg.client.grok.as_str()), ("", "claude", "grok"));
     }
 
     #[test]

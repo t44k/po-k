@@ -1,16 +1,16 @@
 # po-k
 
 *po-k* — from the Hungarian **pók** (spider): one web, with legs reaching every
-box that runs Claude Code.
+box that runs Claude Code or Grok Build.
 
-Start Claude Code sessions on any of your machines, watch them work, answer
-their questions and send them messages, from a web dashboard, over HTTP, or from
-an agent through MCP.
+Start Claude Code or Grok Build sessions on any of your machines, watch them
+work, answer their questions and send them messages, from a web dashboard, over
+HTTP, or from an agent through MCP.
 
 ```
  Browser ────WebSocket──┐
- Agent ──MCP── po-k mcp ┤ po-k serve ◀──WebSocket── po-k @box-1 ── claude -p, claude -p, …
- webhooks ◀─────────────┘                     ◀──── po-k @box-2 ── claude -p, …
+ Agent ──MCP── po-k mcp ┤ po-k serve ◀──WebSocket── po-k @box-1 ── claude -p / grok agent, …
+ webhooks ◀─────────────┘                     ◀──── po-k @box-2 ── claude -p / grok agent, …
 ```
 
 One binary:
@@ -38,7 +38,7 @@ mise run build     # target/release/po-k, dashboard included
 Plain `cargo build --release` works as well; the binary then serves whatever
 dashboard was built last, or a page that says there is none.
 
-Every box needs `claude` on its `PATH`, logged in.
+Every box needs `claude` and/or `grok` on its `PATH`, logged in.
 
 ## Quick start
 
@@ -61,7 +61,7 @@ choose a box and a directory, and type.
 To start both at boot: `po-k serve --install-systemd` on the server, and
 `po-k --install-systemd` on the boxes, with `client.server_url` set in
 `~/.config/po-k/po-k.yaml`. The client's unit keeps the `PATH` of the shell you
-install it from, so that it finds `claude`; install again when that changes.
+install it from, so that it finds `claude` and `grok`; install again when that changes.
 
 ## The dashboard
 
@@ -136,10 +136,12 @@ Typical flow: `hosts` → `connect(host, meta)` once to set where wake-ups go �
   whenever it is set. The client warns at startup and the dashboard shows what
   each box uses.
 - **Taking over in a terminal.** End the session in the dashboard; it then shows
-  the `claude --resume …` command to copy. A running session has none, so that
-  two processes do not write one conversation.
-- **Permission mode** defaults to `bypassPermissions`. With another mode, Claude's
-  requests appear in the dashboard and wait for an answer.
+  the `claude --resume …` or `grok --resume …` command to copy. A running
+  session has none, so that two processes do not write one conversation.
+- **Permission mode** defaults to `bypassPermissions`. With another mode, the
+  agent's requests appear in the dashboard and wait for an answer.
+- **Choosing the agent.** New session has an Agent picker. The HTTP API and MCP
+  take `"backend": "grok"`; without it the session is Claude Code.
 
 ## Security
 
@@ -169,7 +171,8 @@ server:
 client:
   server_url: ws://myserver:13658
   name: ""          # default: the host name
-  claude: claude    # the executable
+  claude: claude    # the Claude Code executable
+  grok: grok        # the Grok Build executable
 ```
 
 | flag | variable | for | meaning |
@@ -178,7 +181,7 @@ client:
 | `--token-file`, `--token` | `POK_TOKEN_FILE`, `POK_TOKEN` | all | the fleet token; a given value is written to the file (mode 0600) |
 | `--bind`, `--db` | `POK_BIND`, `POK_DB` | `serve` | address; database (`~/.config/po-k/server.db`) |
 | `--notify-url` | `POK_NOTIFY_URL` | `serve` | ntfy topic for notifications |
-| `--server`, `--name`, `--claude`, `--state-dir` | `POK_SERVER`, `POK_NAME`, `POK_CLAUDE`, `POK_STATE_DIR` | client | see above; session state (`~/.local/state/po-k`) |
+| `--server`, `--name`, `--claude`, `--grok`, `--state-dir` | `POK_SERVER`, `POK_NAME`, `POK_CLAUDE`, `POK_GROK`, `POK_STATE_DIR` | client | see above; session state (`~/.local/state/po-k`) |
 | `--url` | `POK_URL` | `mcp` | the server |
 | `--webhook-url`, `--webhook-secret-env`, `--webhook-secret-file`, `--meta` | `POK_WEBHOOK_URL`, `POK_WEBHOOK_SECRET_ENV`, `POK_WEBHOOK_SECRET_FILE`, `POK_META` | `mcp` | defaults for `create`, `watch`, `connect` |
 
@@ -229,7 +232,7 @@ through `POK_WEB_DIST` (else `crates/pok-web/dist`).
   client and dashboard
 - `crates/po-k` — the binary: `server/`, `client/`, `cmd/`
 - `crates/pok-web` — the dashboard ([Leptos](https://leptos.dev), compiled to WASM)
-- `crates/pok-tests` — end-to-end tests with a scripted stand-in for `claude`
+- `crates/pok-tests` — end-to-end tests with scripted stand-ins for `claude` and `grok`
 
 `mise run test` runs everything; the tests start no real Claude.
 `crates/po-k/tests/fixtures/stream/` holds recorded `claude -p` traffic.

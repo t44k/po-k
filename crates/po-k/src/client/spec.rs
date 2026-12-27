@@ -51,8 +51,14 @@ impl SessionSpec {
         }
     }
 
+    pub fn backend(&self) -> &str {
+        self.request.backend()
+    }
+    pub fn is_grok(&self) -> bool {
+        self.request.is_grok()
+    }
     pub fn model(&self) -> &str {
-        self.request.model.as_deref().unwrap_or(defaults::MODEL)
+        self.request.model.as_deref().unwrap_or(if self.is_grok() { pok_proto::DEFAULT_GROK_MODEL } else { defaults::MODEL })
     }
     pub fn effort(&self) -> &str {
         self.request.effort.as_deref().unwrap_or(defaults::EFFORT)
@@ -67,6 +73,7 @@ impl SessionSpec {
             cc_session_id: self.cc_session_id.clone(),
             name: self.name.clone(),
             cwd: self.request.cwd.clone(),
+            backend: self.backend().into(),
             model: self.model().into(),
             effort: self.effort().into(),
             permission_mode: self.permission_mode().into(),

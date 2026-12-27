@@ -165,8 +165,15 @@ fn change(host: String, current: String, e: leptos::ev::Event, command: impl FnO
 #[component]
 fn ModelSelect(sid: String, host: String, current: String, online: Memo<bool>) -> impl IntoView {
     let app = app();
-    let mut models: Vec<(String, String)> =
-        app.hosts.with_untracked(|h| h.get(&host).map(|h| h.info.models.iter().map(|m| (m.value.clone(), m.name.clone())).collect())).unwrap_or_default();
+    let grok = app.sessions.with_untracked(|s| s.get(&sid).is_some_and(|s| s.info.backend == "grok"));
+    let mut models: Vec<(String, String)> = app.hosts.with_untracked(|h| {
+        h.get(&host)
+            .map(|h| {
+                let list = if grok { &h.info.grok_models } else { &h.info.models };
+                list.iter().map(|m| (m.value.clone(), m.name.clone())).collect()
+            })
+            .unwrap_or_default()
+    });
     if !models.iter().any(|(v, _)| *v == current) {
         models.insert(0, (current.clone(), current.clone()));
     }
@@ -287,7 +294,8 @@ fn Ended(session: Memo<Option<SessionView>>) -> impl IntoView {
     move || {
         let s = session.get()?;
         let sid = s.info.session_id.clone();
-        let command = format!("cd {} && claude --resume {}", shell_quote(&s.info.cwd), shell_quote(&s.info.cc_session_id));
+        let resume = if s.info.backend == "grok" { "grok --resume" } else { "claude --resume" };
+        let command = format!("cd {} && {resume} {}", shell_quote(&s.info.cwd), shell_quote(&s.info.cc_session_id));
         let shown = command.clone();
         Some(view! {
             <div class="ended">

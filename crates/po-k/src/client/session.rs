@@ -15,12 +15,14 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use super::autopilot::Decision;
+use super::grok::{self, Projector as GrokProjector};
 use super::log::EventLog;
 use super::process::{self, FromClaude, Process};
 use super::spec::SessionSpec;
 use super::stream::{self, Out, Projector, TurnSummary};
 use super::uplink::Uplink;
 use super::{files, images, tasks};
+use std::collections::VecDeque;
 use crate::util::now_epoch;
 
 pub type ReplyTx = oneshot::Sender<Reply>;
@@ -100,22 +102,36 @@ enum Control {
     SetMode(String, ReplyTx),
 }
 
+struct Queued {
+    text: String,
+    files: Vec<files::Saved>,
+    source: Option<String>,
+}
+
 struct Actor {
     spec: SessionSpec,
     shared: Arc<Shared>,
     uplink: Uplink,
     claude: PathBuf,
+    grok: PathBuf,
     proc: Option<Process>,
     proj: Projector,
+    gproj: GrokProjector,
     pending: HashMap<String, Pending>,
     controls: HashMap<String, Control>,
     /// Autopilot's next prompt and when to send it.
     next_round: Option<(Instant, String)>,
+    rpc: u64,
+    prompt_rpc: Option<u64>,
+    grok_queue: VecDeque<Queued>,
+    /// po-k request id → JSON-RPC id of `session/request_permission`.
+    grok_perm: HashMap<String, Value>,
+    grok_perm_params: HashMap<String, Value>,
 }
 
 /// Wrap a session directory into a running actor. `spec` was just created or
 /// loaded from disk.
-pub fn open(spec: SessionSpec, dir: PathBuf, claude: PathBuf, uplink: Uplink) -> Result<Handle> {
+pub fn open(spec: SessionSpec, dir: PathBuf, claude: PathBuf, grok: PathBuf, uplink: Uplink) -> Result<Handle> {
     let log = EventLog::open(&dir.join("events.jsonl"))?;
     let shared = Arc::new(Shared { info: Mutex::new(spec.info(0)), log: Mutex::new(log), dir });
     let (tx, rx) = mpsc::unbounded_channel();
@@ -124,11 +140,18 @@ pub fn open(spec: SessionSpec, dir: PathBuf, claude: PathBuf, uplink: Uplink) ->
         shared: shared.clone(),
         uplink,
         claude,
+        grok,
         proc: None,
         proj: Projector::default(),
+        gproj: GrokProjector::default(),
         pending: HashMap::new(),
         controls: HashMap::new(),
         next_round: None,
+        rpc: 0,
+        prompt_rpc: None,
+        grok_queue: VecDeque::new(),
+        grok_perm: HashMap::new(),
+        grok_perm_params: HashMap::new(),
     };
     tokio::spawn(actor.run(rx));
     Ok(Handle { tx, shared })
@@ -196,7 +219,11 @@ impl Actor {
     /// After a client restart: clean up what the previous one left.
     async fn recover(&mut self) {
         if let Some(pid) = self.spec.pid.take() {
-            process::reap_leftover(pid, &self.spec.cc_session_id).await;
+            if self.spec.is_grok() {
+                process::reap_grok_leftover(pid).await;
+            } else {
+                process::reap_leftover(pid, &self.spec.cc_session_id).await;
+            }
         }
         tasks::all_stopped(&mut self.spec.tasks);
         let (was_busy, open) = {
@@ -215,8 +242,12 @@ impl Actor {
         self.publish();
     }
 
-    /// Make sure a process runs. `reply` is answered once Claude Code is up.
+    /// Make sure a process runs. `reply` is answered once the agent is up.
     async fn start(&mut self, reply: Option<ReplyTx>) {
+        if self.spec.is_grok() {
+            self.start_grok(reply).await;
+            return;
+        }
         let spawned = self.spec.write_files(&self.shared.dir).and_then(|files| {
             let args = process::args(&self.spec, &files);
             Process::spawn(&self.claude, &self.spec.request.cwd, &args)
@@ -239,6 +270,125 @@ impl Actor {
         }
     }
 
+    async fn start_grok(&mut self, reply: Option<ReplyTx>) {
+        let files = match self.spec.write_files(&self.shared.dir) {
+            Ok(f) => f,
+            Err(e) => {
+                if let Some(r) = reply {
+                    let _ = r.send(Reply::error(500, format!("{e:#}")));
+                }
+                return;
+            }
+        };
+        let args = process::grok_args(&self.spec, &files);
+        match Process::spawn(&self.grok, &self.spec.request.cwd, &args) {
+            Err(e) => {
+                let error = format!("{e:#}");
+                tracing::warn!(sid = %self.spec.session_id, %error, "cannot start grok");
+                if let Some(r) = reply {
+                    let _ = r.send(Reply::error(500, error));
+                }
+            }
+            Ok(p) => {
+                tracing::info!(sid = %self.spec.session_id, pid = p.pid, cwd = %self.spec.request.cwd, resume = self.spec.has_transcript, "grok started");
+                self.proc = Some(p);
+                self.gproj = GrokProjector::default();
+                self.rpc = 0;
+                self.prompt_rpc = None;
+                match self.handshake_grok().await {
+                    Ok(init) => {
+                        let first = self.shared.log.lock().unwrap().last_seq() == 0;
+                        let i = self.spec.info(0);
+                        let mut p = json!({
+                            "name": i.name, "cwd": i.cwd, "model": i.model, "effort": i.effort,
+                            "permission_mode": i.permission_mode, "cc_session_id": i.cc_session_id,
+                            "backend": "grok", "grok_version": grok::version_from_init(&init),
+                        });
+                        if first {
+                            p["plugins"] = json!(i.plugins);
+                            p["mcp_servers"] = json!(i.mcp_servers);
+                            p["agent"] = json!(i.agent);
+                            p["profile"] = json!(i.profile);
+                        }
+                        self.record(if first { kinds::CC_STARTED } else { kinds::CC_RECOVERED }, p);
+                        if let Some(Out::Event(kind, payload)) = self.gproj.init_event(&self.spec.cc_session_id, self.spec.model(), self.spec.permission_mode(), &init) {
+                            self.record(kind, payload);
+                        }
+                        self.publish();
+                        if let Some(r) = reply {
+                            let _ = r.send(Reply { status: 201, body: serde_json::to_value(self.info_now()).unwrap_or_default() });
+                        }
+                    }
+                    Err(e) => {
+                        self.stop_process().await;
+                        if let Some(r) = reply {
+                            let _ = r.send(Reply::error(500, format!("grok refused to start: {e}")));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handshake_grok(&mut self) -> Result<Value, String> {
+        let init = self.rpc_grok("initialize", grok::initialize_params()).await?;
+        if let Some(method) = grok::auth_method(&init) {
+            self.rpc_grok("authenticate", json!({ "methodId": method, "_meta": { "headless": true } })).await?;
+        }
+        let load = self.spec.has_transcript && init.get("agentCapabilities").and_then(|c| c.get("loadSession")).and_then(Value::as_bool) == Some(true);
+        let resume = self.spec.has_transcript && init.pointer("/agentCapabilities/sessionCapabilities/resume").is_some();
+        let result = if load {
+            self.gproj.loading = true;
+            let r = self.rpc_grok("session/load", grok::session_params(&self.spec.request, Some(&self.spec.cc_session_id))).await;
+            self.gproj.loading = false;
+            r?
+        } else if resume {
+            self.rpc_grok("session/resume", grok::session_params(&self.spec.request, Some(&self.spec.cc_session_id))).await?
+        } else if self.spec.has_transcript {
+            return Err("this Grok Build cannot resume a session".into());
+        } else {
+            self.rpc_grok("session/new", grok::session_params(&self.spec.request, None)).await?
+        };
+        if let Some(id) = result.get("sessionId").and_then(Value::as_str) {
+            self.spec.cc_session_id = id.to_string();
+        }
+        Ok(init)
+    }
+
+    async fn rpc_grok(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.rpc += 1;
+        let id = self.rpc;
+        if let Some(p) = &self.proc {
+            p.write(&grok::request(id, method, params));
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if Instant::now() > deadline {
+                return Err(format!("{method} timed out"));
+            }
+            let msg = match &mut self.proc {
+                Some(p) => match tokio::time::timeout(Duration::from_secs(60), p.out.recv()).await {
+                    Ok(Some(FromClaude::Message(m))) => m,
+                    Ok(Some(FromClaude::Closed)) | Ok(None) => return Err("grok exited during startup".into()),
+                    Err(_) => return Err(format!("{method} timed out")),
+                },
+                None => return Err("grok is not running".into()),
+            };
+            if grok::rpc_id(&msg).as_deref() == Some(&id.to_string()) && msg.get("method").is_none() {
+                if let Some(e) = grok::rpc_error(&msg) {
+                    return Err(e);
+                }
+                return Ok(msg.get("result").cloned().unwrap_or(json!({})));
+            }
+            self.grok_message(&msg).await;
+        }
+    }
+
+    fn next_rpc(&mut self) -> u64 {
+        self.rpc += 1;
+        self.rpc
+    }
+
     fn control(&mut self, request: Value, then: Control) {
         let id = format!("pok-{}", uuid::Uuid::new_v4().simple());
         if let Some(p) = &self.proc {
@@ -253,7 +403,7 @@ impl Actor {
             p.terminate().await;
         }
         tasks::all_stopped(&mut self.spec.tasks);
-        self.fail_waiting("claude was stopped");
+        self.fail_waiting("the agent was stopped");
         self.cancel_pending();
     }
 
@@ -286,10 +436,12 @@ impl Actor {
         let Some(p) = self.proc.take() else { return };
         let exit = p.exited().await;
         let why = exit.describe();
-        tracing::warn!(sid = %self.spec.session_id, %why, "claude is gone");
-        let busy = self.proj.busy();
+        tracing::warn!(sid = %self.spec.session_id, %why, "the agent is gone");
+        let busy = if self.spec.is_grok() { self.gproj.busy() || self.prompt_rpc.is_some() } else { self.proj.busy() };
         let undelivered = self.proj.undelivered();
         self.proj = Projector::default();
+        self.gproj = GrokProjector::default();
+        self.prompt_rpc = None;
         tasks::all_stopped(&mut self.spec.tasks);
         self.cancel_pending();
         self.fail_waiting(&why);
@@ -304,7 +456,7 @@ impl Actor {
             if !undelivered.is_empty() {
                 p["undelivered"] = json!(undelivered);
             }
-            self.end_autopilot("claude_exited");
+            self.end_autopilot("agent_exited");
             self.record(kinds::TURN_INTERRUPTED, p);
         }
         self.publish();
@@ -331,6 +483,10 @@ impl Actor {
     // ---- output ----
 
     async fn message(&mut self, m: &Value) {
+        if self.spec.is_grok() {
+            self.grok_message(m).await;
+            return;
+        }
         let mut publish = tasks::follow(&mut self.spec.tasks, m);
         for out in self.proj.on_message(m) {
             match out {
@@ -370,6 +526,73 @@ impl Actor {
         }
         if publish {
             self.publish();
+        }
+    }
+
+    async fn grok_message(&mut self, m: &Value) {
+        if m.get("method").and_then(Value::as_str) == Some("session/update") {
+            let update = &m["params"]["update"];
+            let outs = self.gproj.on_update(update);
+            self.apply_grok(outs);
+            return;
+        }
+        if m.get("method").and_then(Value::as_str) == Some("session/request_permission") {
+            let id = grok::rpc_id(m).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            self.grok_perm.insert(id.clone(), m.get("id").cloned().unwrap_or(Value::Null));
+            self.grok_perm_params.insert(id.clone(), m.get("params").cloned().unwrap_or(json!({})));
+            let outs = self.gproj.on_permission(&id, &m["params"]);
+            self.apply_grok(outs);
+            self.publish();
+            return;
+        }
+        if m.get("method").is_some() && m.get("id").is_some() {
+            // File, terminal or elicitation: we did not advertise those.
+            if let Some(p) = &self.proc {
+                p.write(&grok::error(m.get("id").unwrap_or(&Value::Null), -32601, "po-k does not provide this"));
+            }
+            return;
+        }
+        if let Some(id) = grok::rpc_id(m).and_then(|s| s.parse::<u64>().ok()) {
+            if self.prompt_rpc == Some(id) {
+                self.prompt_rpc = None;
+                let finished = match grok::rpc_error(m) {
+                    Some(e) => self.gproj.finish_turn(Err(&e)),
+                    None => self.gproj.finish_turn(Ok(m.get("result").unwrap_or(&Value::Null))),
+                };
+                self.apply_grok(finished);
+                if let Some(next) = self.grok_queue.pop_front() {
+                    let _ = self.send_grok_now(&next.text, &next.files, next.source.as_deref());
+                }
+                self.publish();
+            }
+        }
+    }
+
+    fn apply_grok(&mut self, outs: Vec<Out>) {
+        for out in outs {
+            match out {
+                Out::Delta(d) => self.uplink.delta(&self.spec.session_id, d),
+                Out::Event(kind, p) => {
+                    let dir = &self.shared.dir;
+                    let p = stream::pictures(p, &mut |bytes| images::keep(dir, bytes));
+                    if kind == kinds::USER_PROMPT && !self.spec.has_transcript {
+                        self.spec.has_transcript = true;
+                    }
+                    self.record(kind, p);
+                }
+                Out::Request { id, input, suggestions, question } => {
+                    let deadline = self.spec.request.permission_timeout_secs.map(|s| Instant::now() + Duration::from_secs(s));
+                    self.pending.insert(id, Pending { input, suggestions, question, deadline });
+                }
+                Out::Cancelled(id) => {
+                    self.pending.remove(&id);
+                }
+                Out::Control { .. } => {}
+                Out::Idle(turn) => {
+                    self.cancel_pending();
+                    self.idle(turn);
+                }
+            }
         }
     }
 
@@ -483,13 +706,16 @@ impl Actor {
             let (tx, mut rx) = oneshot::channel();
             self.start(Some(tx)).await;
             if self.proc.is_none() {
-                return Err(rx.try_recv().map(|r| r.error_text()).unwrap_or_else(|_| "cannot start claude".into()));
+                return Err(rx.try_recv().map(|r| r.error_text()).unwrap_or_else(|_| "cannot start the agent".into()));
             }
         }
         // Somebody's prompt takes the place of the round that was due.
         self.next_round = None;
         if let Some(run) = &mut self.spec.autopilot {
             run.prompt_sent(now_epoch());
+        }
+        if self.spec.is_grok() {
+            return self.send_grok(text, files, source);
         }
         let cursor = self.shared.log.lock().unwrap().last_seq();
         let uuid = uuid::Uuid::new_v4().to_string();
@@ -514,6 +740,52 @@ impl Actor {
         Ok(cursor)
     }
 
+    fn send_grok(&mut self, text: &str, files: &[files::Saved], source: Option<&str>) -> Result<i64, String> {
+        if self.prompt_rpc.is_some() || self.gproj.busy() {
+            let cursor = self.shared.log.lock().unwrap().last_seq();
+            let mut p = json!({ "text": text });
+            if let Some(s) = source {
+                p["source"] = json!(s);
+            }
+            if !files.is_empty() {
+                p["files"] = files::for_event(files);
+            }
+            self.record(kinds::PROMPT_QUEUED, p);
+            self.grok_queue.push_back(Queued { text: text.into(), files: files.to_vec(), source: source.map(str::to_string) });
+            self.publish();
+            return Ok(cursor);
+        }
+        self.send_grok_now(text, files, source)
+    }
+
+    fn send_grok_now(&mut self, text: &str, files: &[files::Saved], source: Option<&str>) -> Result<i64, String> {
+        let cursor = self.shared.log.lock().unwrap().last_seq();
+        let mut p = json!({ "text": text });
+        if let Some(s) = source {
+            p["source"] = json!(s);
+        }
+        if !files.is_empty() {
+            p["files"] = files::for_event(files);
+        }
+        self.record(kinds::PROMPT_QUEUED, p.clone());
+        self.record(kinds::USER_PROMPT, p);
+        if !self.spec.has_transcript {
+            self.spec.has_transcript = true;
+        }
+        self.gproj.begin_turn();
+        let id = self.next_rpc();
+        self.prompt_rpc = Some(id);
+        if let Some(proc) = &self.proc {
+            proc.write(&grok::request(
+                id,
+                "session/prompt",
+                json!({ "sessionId": self.spec.cc_session_id, "prompt": grok::prompt_blocks(text, files) }),
+            ));
+        }
+        self.publish();
+        Ok(cursor)
+    }
+
     async fn command(&mut self, cmd: Command, reply: ReplyTx) {
         let answer = match cmd {
             Command::Send { text, files, .. } => self.prompt(text, files).await,
@@ -525,6 +797,9 @@ impl Actor {
                     self.record(kinds::STOP, json!({ "interrupted": true }));
                     self.publish();
                     Reply::ok(json!({ "ok": true }))
+                } else if self.spec.is_grok() && self.proc.is_some() && (self.gproj.busy() || self.prompt_rpc.is_some()) {
+                    self.interrupt_grok();
+                    Reply::ok(json!({ "ok": true }))
                 } else if self.proc.is_some() && self.proj.busy() {
                     return self.control(json!({ "subtype": "interrupt" }), Control::Interrupt(reply));
                 } else {
@@ -532,9 +807,12 @@ impl Actor {
                 }
             }
             Command::Clear { .. } => {
-                let busy = self.proj.busy() || self.next_round.is_some();
+                let busy = self.proj.busy() || self.gproj.busy() || self.prompt_rpc.is_some() || self.next_round.is_some();
                 self.stop_process().await;
                 self.proj = Projector::default();
+                self.gproj = GrokProjector::default();
+                self.prompt_rpc = None;
+                self.grok_queue.clear();
                 self.end_autopilot("cleared");
                 self.spec.cc_session_id = uuid::Uuid::new_v4().to_string();
                 self.spec.has_transcript = false;
@@ -548,6 +826,17 @@ impl Actor {
             Command::SetModel { model, .. } => {
                 if model.trim().is_empty() || model.starts_with('-') {
                     Reply::error(400, format!("model {model:?} is not valid"))
+                } else if self.spec.is_grok() {
+                    if self.gproj.busy() || self.prompt_rpc.is_some() {
+                        Reply::error(409, "wait until the turn ends to change the model")
+                    } else {
+                        if self.proc.is_some() {
+                            self.stop_process().await;
+                        }
+                        self.change(Some(model.clone()), None);
+                        self.publish();
+                        Reply::ok(json!({ "ok": true, "model": model }))
+                    }
                 } else if self.proc.is_some() {
                     return self.control(json!({ "subtype": "set_model", "model": model }), Control::SetModel(model, reply));
                 } else {
@@ -559,6 +848,17 @@ impl Actor {
             Command::SetPermissionMode { mode, .. } => {
                 if !pok_proto::PERMISSION_MODES.contains(&mode.as_str()) {
                     Reply::error(400, format!("mode {mode:?} is not one of {:?}", pok_proto::PERMISSION_MODES))
+                } else if self.spec.is_grok() {
+                    if self.gproj.busy() || self.prompt_rpc.is_some() {
+                        Reply::error(409, "wait until the turn ends to change the permission mode")
+                    } else {
+                        if self.proc.is_some() {
+                            self.stop_process().await;
+                        }
+                        self.change(None, Some(mode.clone()));
+                        self.publish();
+                        Reply::ok(json!({ "ok": true, "permission_mode": mode }))
+                    }
                 } else if self.proc.is_some() {
                     return self.control(json!({ "subtype": "set_permission_mode", "mode": mode }), Control::SetMode(mode, reply));
                 } else {
@@ -639,7 +939,11 @@ impl Actor {
             let default = if p.question { "The user declined to answer." } else { "The user denied this." };
             json!({ "behavior": "deny", "message": message.unwrap_or_else(|| default.into()) })
         };
-        self.respond(request_id, response);
+        if self.spec.is_grok() {
+            self.respond_grok(request_id, allow, a.remember);
+        } else {
+            self.respond(request_id, response);
+        }
         let mut e = json!({ "request_id": request_id, "behavior": a.behavior });
         if let Some(m) = a.message {
             e["message"] = json!(m);
@@ -683,6 +987,33 @@ impl Actor {
         }
     }
 
+    fn respond_grok(&mut self, request_id: &str, allow: bool, remember: bool) {
+        self.gproj.answered(request_id);
+        let rpc_id = self.grok_perm.remove(request_id).unwrap_or(Value::Null);
+        let params = self.grok_perm_params.remove(request_id).unwrap_or(json!({}));
+        if let Some(proc) = &self.proc {
+            proc.write(&grok::result(&rpc_id, grok::permission_result(&params, allow, remember)));
+        }
+    }
+
+    fn interrupt_grok(&mut self) {
+        if let Some(proc) = &self.proc {
+            proc.write(&grok::notify("session/cancel", json!({ "sessionId": self.spec.cc_session_id })));
+        }
+        let ids: Vec<String> = self.grok_perm.keys().cloned().collect();
+        for id in ids {
+            let rpc_id = self.grok_perm.remove(&id).unwrap_or(Value::Null);
+            self.grok_perm_params.remove(&id);
+            self.pending.remove(&id);
+            self.gproj.answered(&id);
+            if let Some(proc) = &self.proc {
+                proc.write(&grok::result(&rpc_id, json!({ "outcome": { "outcome": "cancelled" } })));
+            }
+            self.record(kinds::PERMISSION_DECISION, json!({ "request_id": id, "behavior": "cancelled" }));
+        }
+        self.grok_queue.clear();
+    }
+
     // ---- timers ----
 
     fn deadline(&self) -> Option<Instant> {
@@ -702,7 +1033,7 @@ impl Actor {
         }
         if let Some((_, prompt)) = self.next_round.take_if(|(t, _)| *t <= now) {
             if let Err(e) = self.send(&prompt, &[], Some("autopilot")).await {
-                self.end_autopilot("claude_exited");
+                self.end_autopilot("agent_exited");
                 self.record(kinds::TURN_INTERRUPTED, json!({ "reason": e }));
                 self.publish();
             }

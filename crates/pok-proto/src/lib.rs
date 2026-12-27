@@ -20,7 +20,10 @@ mod status;
 mod stopped;
 
 pub use create::{slugify, AutopilotConfig, CreateRequest, McpServer, DEFAULT_CONTINUE_PROMPT};
-pub use create::{DEFAULT_EFFORT, DEFAULT_MODEL, DEFAULT_PERMISSION_MODE, EFFORTS, PERMISSION_MODES};
+pub use create::{
+    BACKENDS, BACKEND_CLAUDE, BACKEND_GROK, DEFAULT_EFFORT, DEFAULT_GROK_MODEL, DEFAULT_MODEL, DEFAULT_PERMISSION_MODE, EFFORTS,
+    GROK_EFFORTS, PERMISSION_MODES,
+};
 pub use status::{Status, StatusFold};
 pub use stopped::{one_line, Reason, Stopped};
 
@@ -144,11 +147,13 @@ pub struct Peek {
 #[serde(default)]
 pub struct SessionInfo {
     pub session_id: String,
-    /// Claude Code's own session id: what `claude --resume` takes. Changes on
-    /// `clear`; po-k's `session_id` does not.
+    /// The agent's own session id: what `claude --resume` or `grok --resume`
+    /// takes. Changes on `clear`; po-k's `session_id` does not.
     pub cc_session_id: String,
     pub name: String,
     pub cwd: String,
+    /// `claude` or `grok`.
+    pub backend: String,
     pub model: String,
     pub effort: String,
     pub permission_mode: String,
@@ -160,7 +165,7 @@ pub struct SessionInfo {
     pub autopilot: Option<AutopilotConfig>,
     pub started_at: String,
     pub ended_at: Option<String>,
-    /// Is a `claude` process running right now? An idle session without one is
+    /// Is the agent process running right now? An idle session without one is
     /// resumed by its next prompt.
     pub running: bool,
     pub pid: Option<u32>,
@@ -214,6 +219,13 @@ pub struct HostInfo {
     /// How Claude Code authenticates: `api_key`, or the subscription's name.
     pub auth: Option<String>,
     pub models: Vec<ModelInfo>,
+    /// `grok version`, or `None` while unknown.
+    pub grok_version: Option<String>,
+    /// Why Grok Build cannot be used on this box, if it cannot.
+    pub grok_error: Option<String>,
+    /// How Grok Build authenticates: `api_key`, or `login`.
+    pub grok_auth: Option<String>,
+    pub grok_models: Vec<ModelInfo>,
     pub profiles: Vec<ProfileInfo>,
 }
 

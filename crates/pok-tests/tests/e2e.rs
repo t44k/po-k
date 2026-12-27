@@ -93,7 +93,7 @@ impl Box_ {
         // A child process that another test is just forking holds our lock
         // file for a moment.
         let client = eventually("the state directory", || async {
-            Client::open(Options { host: host.into(), state_dir: state_dir.into(), claude: env!("CARGO_BIN_EXE_fake-claude").into() }).ok()
+            Client::open(Options { host: host.into(), state_dir: state_dir.into(), claude: env!("CARGO_BIN_EXE_fake-claude").into(), grok: env!("CARGO_BIN_EXE_fake-grok").into() }).ok()
         })
         .await;
         let c = client.clone();
@@ -633,7 +633,7 @@ async fn a_wrong_token_or_a_taken_name_is_refused() {
     assert!(w.box_.client.uplink.is_up());
     other.stop().await;
     let client = eventually("the state directory", || async {
-        Client::open(Options { host: "x".into(), state_dir: state.clone(), claude: "/bin/false".into() }).ok()
+        Client::open(Options { host: "x".into(), state_dir: state.clone(), claude: "/bin/false".into(), grok: "/bin/false".into() }).ok()
     })
     .await;
     let bad = tokio::spawn(link::run(client.clone(), link::ws_url(&w.server.addr.to_string()).unwrap(), "wrong".into()));
@@ -832,4 +832,35 @@ async fn a_session_says_since_when_and_why() {
     }
     w.call("DELETE", &format!("/sessions/{sid}"), Value::Null).await;
     assert_eq!(view().await["stopped"]["reason"], "ended");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grok_session_works_like_a_claude_one() {
+    let w = World::new().await;
+    let hosts = eventually("the grok probe", || async { Some(w.get("/hosts").await).filter(|h| h[0]["grok_version"].is_string()) }).await;
+    assert_eq!((hosts[0]["grok_version"].as_str(), hosts[0]["grok_models"][0]["value"].as_str()), (Some("0.0.0-fake"), Some("grok-4.7")));
+
+    let sid = w.create(json!({ "backend": "grok", "model": "grok-4.7", "prompt": "echo hello grok" })).await;
+    let view = w.get(&format!("/sessions/{sid}")).await;
+    assert_eq!(view["backend"], "grok");
+    w.wait(&sid, 0, "idle").await;
+    assert_eq!(w.last(&sid, "stop").await["last_assistant_message"], "hello grok");
+
+    assert_eq!(w.ask(&sid, "remember sesame").await, "ok");
+    w.call("POST", &format!("/sessions/{sid}/interrupt"), json!({})).await;
+    // Stop the process by ending? Resume after a client-side stop: send after idle is enough
+    // if the process is still up. Force a resume by interrupting a sleep, then asking again.
+    let cursor = w.send(&sid, "sleep 60000").await;
+    eventually("working", || async { Some(w.get(&format!("/sessions/{sid}/status")).await).filter(|v| v["status"] == "working") }).await;
+    w.call("POST", &format!("/sessions/{sid}/interrupt"), json!({})).await;
+    w.wait(&sid, cursor, "idle").await;
+    assert_eq!(w.ask(&sid, "recall").await, "sesame");
+
+    let cursor = w.send(&sid, "permission").await;
+    let st = w.wait(&sid, cursor, "awaiting_input").await;
+    let rid = st["deciding_event"]["payload"]["request_id"].as_str().unwrap();
+    let (s, _) = w.call("POST", &format!("/sessions/{sid}/permission_requests/{rid}"), json!({ "behavior": "allow" })).await;
+    assert_eq!(s, 200);
+    w.wait(&sid, st["boundary_cursor"].as_i64().unwrap(), "idle").await;
+    assert_eq!(w.last(&sid, "stop").await["last_assistant_message"], "allowed");
 }
