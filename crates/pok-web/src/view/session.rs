@@ -301,7 +301,7 @@ fn Ended(session: Memo<Option<SessionView>>) -> impl IntoView {
                 </p>
                 <div class="actions">
                     <a class="button" href=Route::New { host: Some(s.host.clone()), cwd: Some(s.info.cwd.clone()) }.href()>"New session in this directory"</a>
-                    <button on:click=move |_| {
+                    <button class="danger" on:click=move |_| {
                         let sid = sid.clone();
                         if confirm("Delete this transcript? This cannot be undone.") {
                             spawn_local(async move {

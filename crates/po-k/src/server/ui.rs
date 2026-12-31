@@ -8,13 +8,17 @@
 //!   - the WebSocket also checks `Origin`, because browsers let any page open
 //!     one;
 //!   - the page runs under a Content-Security-Policy without inline script
-//!     beyond the one loader the build produced.
+//!     beyond the one loader the build produced (and what an embedding
+//!     program's [`Frame`] puts in).
 //!
 //! Every link of the page is relative, so it works under any path prefix.
+//! An embedding program may put the dashboard into its own page ([`Frame`]):
+//! its header above, its title, icon and styles.
 
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, OriginalUri, Path, Request, State};
+use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -111,6 +115,30 @@ fn same_origin(headers: &HeaderMap) -> bool {
     [get("host"), get("x-forwarded-host")].into_iter().flatten().any(|h| h.eq_ignore_ascii_case(origin))
 }
 
+// ---- the page around the dashboard ----
+
+/// What a program that embeds po-k puts around the dashboard
+/// ([`crate::server::Options::frame`]): its own header above it, its own
+/// title, icon and styles. Asked at every load of the page, so that the
+/// header can say who is signed in.
+pub trait Frame: Send + Sync {
+    /// `None`: po-k's own page.
+    fn frame(&self, req: &Parts) -> Option<PageFrame>;
+}
+
+/// See [`Frame`]. Both are HTML and go into the page as they are; an inline
+/// script in them is allowed by the page's Content-Security-Policy.
+#[derive(Clone, Debug, Default)]
+pub struct PageFrame {
+    /// The end of `<head>`, after po-k's stylesheet: a `<title>` (the tab's
+    /// name; waiting sessions are counted in front of it), an icon, styles.
+    /// po-k's own title and icon are left out.
+    pub head: String,
+    /// The top of `<body>`, above the dashboard, which takes the rest of
+    /// the window.
+    pub top: String,
+}
+
 // ---- files ----
 
 /// `crates/pok-web/dist`, or wherever `POK_WEB_DIST` said (see `build.rs`).
@@ -123,10 +151,11 @@ const NOT_BUILT: &str = "<!doctype html><meta charset=utf-8><title>po-k</title><
 Build it with <code>mise run build</code>. The HTTP API works: see <a href=\"help\">help</a>.</p>";
 
 /// Serves the dashboard for everything that is not an API route.
-pub async fn asset(state: &AppState, uri: &Uri, headers: &HeaderMap) -> Option<Response> {
+pub async fn asset(state: &AppState, uri: &Uri, req: &Parts) -> Option<Response> {
+    let headers = &req.headers;
     let path = uri.path().trim_start_matches('/');
     if path.is_empty() || path == "index.html" {
-        return Some(index(state));
+        return Some(index(state, req));
     }
     let file = Dist::get(path)?;
     let etag = format!("\"{}\"", file.metadata.sha256_hash()[..16].iter().map(|b| format!("{b:02x}")).collect::<String>());
@@ -154,10 +183,14 @@ pub async fn asset(state: &AppState, uri: &Uri, headers: &HeaderMap) -> Option<R
     )
 }
 
-fn index(state: &AppState) -> Response {
+fn index(state: &AppState, req: &Parts) -> Response {
     let html = Dist::get("index.html").map(|f| String::from_utf8_lossy(&f.data).into_owned());
-    let html = html.map(|h| with_settings(state, h)).unwrap_or_else(|| NOT_BUILT.to_string());
-    let csp = csp(&html);
+    let frame = html.as_ref().and(state.frame.as_ref()).and_then(|f| f.frame(req));
+    let html = match html {
+        Some(h) => framed(with_settings(state, h), frame.as_ref()),
+        None => NOT_BUILT.to_string(),
+    };
+    let csp = csp(&html, frame.is_some());
     Response::builder()
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-cache")
@@ -183,14 +216,42 @@ fn with_settings(state: &AppState, html: String) -> String {
     }
 }
 
+/// The page in the embedding program's frame: its title and icon instead
+/// of po-k's, its tags at the end of `<head>`, its header at the top of
+/// `<body>`.
+fn framed(html: String, frame: Option<&PageFrame>) -> String {
+    let Some(frame) = frame else { return html };
+    let mut html = cut(html, "<title>", "</title>");
+    html = cut(html, "<link rel=\"icon\"", ">");
+    // The body first: what the head brings cannot be taken for it.
+    if let Some(i) = html.find("<body").and_then(|i| html[i..].find('>').map(|j| i + j + 1)) {
+        html.insert_str(i, &frame.top);
+    }
+    if let Some(i) = html.find("</head>") {
+        html.insert_str(i, &frame.head);
+    }
+    html
+}
+
+/// `html` without the first piece from `start` to the end of `end`.
+fn cut(mut html: String, start: &str, end: &str) -> String {
+    if let Some(i) = html.find(start) {
+        if let Some(j) = html[i..].find(end) {
+            html.replace_range(i..i + j + end.len(), "");
+        }
+    }
+    html
+}
+
 fn attribute(v: &str) -> String {
     v.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
 /// Scripts: our own files, WebAssembly, and exactly the inline loader in this
-/// index.html. Images and fonts: nothing from elsewhere, so a transcript
-/// cannot make the browser call home.
-fn csp(html: &str) -> String {
+/// index.html (and the inline scripts of a frame). Images and fonts: nothing
+/// from elsewhere, so a transcript cannot make the browser call home. Forms:
+/// none of po-k's own; a frame's (signing out) go to the same site.
+fn csp(html: &str, framed: bool) -> String {
     let mut hashes = String::new();
     let mut rest = html;
     while let Some(i) = rest.find("<script") {
@@ -203,7 +264,8 @@ fn csp(html: &str) -> String {
     }
     format!(
         "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'{hashes}; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
-         connect-src 'self'; font-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+         connect-src 'self'; font-src 'self'; manifest-src 'self'; base-uri 'none'; form-action {}; frame-ancestors 'none'",
+        if framed { "'self'" } else { "'none'" }
     )
 }
 
@@ -390,9 +452,13 @@ mod tests {
         assert!(!same_origin(&h(&[("host", "box:13658")])));
     }
 
+    fn parts() -> Parts {
+        axum::http::Request::new(()).into_parts().0
+    }
+
     #[tokio::test]
     async fn the_page_is_there_and_unknown_files_are_not() {
-        let h = HeaderMap::new();
+        let h = parts();
         let state = crate::server::http::test_support::test_state().await;
         let page = asset(&state, &Uri::from_static("/"), &h).await.unwrap();
         assert!(page.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap().starts_with("default-src 'none'"));
@@ -422,10 +488,61 @@ mod tests {
     #[test]
     fn csp_allows_exactly_the_inline_loader() {
         let html = r#"<head><script type="module">import x from '/a.js';</script><script src="/b.js"></script></head>"#;
-        let p = csp(html);
+        let p = csp(html, false);
         let hash = STANDARD.encode(Sha256::digest("import x from '/a.js';"));
         assert!(p.contains(&format!("'sha256-{hash}'")), "{p}");
         assert_eq!(p.matches("sha256-").count(), 1);
         assert!(!p.split(';').find(|d| d.contains("script-src")).unwrap().contains("unsafe-inline"));
+        assert!(p.contains("form-action 'none'"), "{p}");
+        assert!(csp(html, true).contains("form-action 'self'"), "a frame's form signs out");
+    }
+
+    /// What Trunk writes, in short.
+    const BUILT: &str = "<!doctype html>\n<html lang=\"en\">\n  <head>\n    <meta charset=\"utf-8\" />\n    <title>po-k</title>\n    \
+        <link rel=\"icon\" href=\"./icon-1.svg\" integrity=\"sha384-x\"/>\n    <link rel=\"stylesheet\" href=\"./style-1.css\"/>\n    \
+        <script type=\"module\">import init from './pok-web-1.js';</script></head>\n  <body>\n    <div id=\"pok\"></div>\n  </body>\n</html>\n";
+
+    #[test]
+    fn a_frame_brings_its_title_icon_styles_and_header() {
+        assert_eq!(framed(BUILT.into(), None), BUILT, "no frame: po-k's own page");
+        let frame = PageFrame {
+            head: "<title>Claude · x</title><link rel=\"icon\" href=\"/fav.png\"><style>body{}</style>".into(),
+            top: "<header>theirs<script>menu()</script></header>".into(),
+        };
+        let page = framed(BUILT.into(), Some(&frame));
+        assert!(!page.contains("<title>po-k</title>") && !page.contains("icon-1.svg"), "{page}");
+        assert_eq!(page.matches("<title>").count(), 1);
+        assert!(page.find("style-1.css").unwrap() < page.find("<style>body{}</style>").unwrap(), "after po-k's styles: {page}");
+        assert!(page.contains("<style>body{}</style></head>"), "{page}");
+        assert!(page.contains("<body><header>theirs<script>menu()</script></header>\n    <div id=\"pok\">"), "{page}");
+        let p = csp(&page, true);
+        assert_eq!(p.matches("sha256-").count(), 2, "the loader and the frame's script: {p}");
+    }
+
+    struct Theirs;
+    impl Frame for Theirs {
+        fn frame(&self, req: &Parts) -> Option<PageFrame> {
+            req.headers.contains_key("cookie").then(|| PageFrame { head: "<title>theirs</title>".into(), top: "<header></header>".into() })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_frame_is_asked_at_every_load() {
+        let mut state = crate::server::http::test_support::test_state().await;
+        state.frame = Some(std::sync::Arc::new(Theirs));
+        let page = |cookie: bool| {
+            let mut req = axum::http::Request::builder();
+            if cookie {
+                req = req.header("cookie", "x=1");
+            }
+            req.body(()).unwrap().into_parts().0
+        };
+        let built = Dist::get("index.html").is_some();
+        let policy = |r: Response| r.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap().to_string();
+        let with = asset(&state, &Uri::from_static("/"), &page(true)).await.unwrap();
+        // Built without the dashboard there is nothing to frame.
+        assert_eq!(policy(with).contains("form-action 'self'"), built);
+        let without = asset(&state, &Uri::from_static("/"), &page(false)).await.unwrap();
+        assert!(policy(without).contains("form-action 'none'"));
     }
 }

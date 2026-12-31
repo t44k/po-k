@@ -89,7 +89,7 @@ pub fn Host(name: String) -> impl IntoView {
                     {if h.connected {
                         view! { <p><a class="button" href=Route::New { host: Some(h.info.host.clone()), cwd: None }.href()>"New session here"</a></p> }.into_any()
                     } else {
-                        view! { <p><button on:click=forget>"Forget this box"</button></p> }.into_any()
+                        view! { <p><button class="danger" on:click=forget>"Forget this box"</button></p> }.into_any()
                     }}
                 }
             })}

@@ -40,7 +40,8 @@ pub fn Sidebar() -> impl IntoView {
     view! {
         <nav class="sidebar" aria-label="Sessions">
             <header>
-                <a class="mark" href=Route::Home.href()>"po-k"</a>
+                // An embedding program may call the dashboard otherwise.
+                <a class="mark" href=Route::Home.href()>{crate::util::setting("pok-name").unwrap_or_else(|| "po-k".into())}</a>
                 <a class="button primary" href=Route::New { host: None, cwd: None }.href()>"New session"</a>
             </header>
             <div class="scroll">

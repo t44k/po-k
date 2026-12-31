@@ -10,7 +10,7 @@
 //! watches and notifications, which are not about one box ([`scope_guard`]).
 
 use axum::extract::{DefaultBodyLimit, OriginalUri, Path, Request, State};
-use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::http::{Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post, MethodRouter};
@@ -110,7 +110,9 @@ async fn scope_guard(
 }
 
 /// Dashboard files, else a 404 that helps.
-async fn fallback(State(state): State<AppState>, method: Method, uri: Uri, OriginalUri(original): OriginalUri, headers: HeaderMap) -> Response {
+async fn fallback(State(state): State<AppState>, OriginalUri(original): OriginalUri, req: Request) -> Response {
+    let (parts, _) = req.into_parts();
+    let (method, uri) = (parts.method.clone(), parts.uri.clone());
     if matches!(method, Method::GET | Method::HEAD) {
         // Mounted under a prefix and asked for the prefix itself: the page's
         // relative links need the slash.
@@ -122,7 +124,7 @@ async fn fallback(State(state): State<AppState>, method: Method, uri: Uri, Origi
             };
             return Redirect::permanent(&to).into_response();
         }
-        if let Some(r) = ui::asset(&state, &uri, &headers).await {
+        if let Some(r) = ui::asset(&state, &uri, &parts).await {
             return r;
         }
     }

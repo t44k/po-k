@@ -234,10 +234,15 @@ impl App {
             }
             sid
         });
-        // Whoever waits for you shows in the browser tab.
+        // Whoever waits for you shows in the browser tab, in front of the
+        // name the page came with (po-k's, or an embedding program's).
+        let title = match document().title() {
+            t if t.trim().is_empty() => "po-k".to_string(),
+            t => t,
+        };
         Effect::new(move |_| {
             let n = me.sessions.with(|s| s.values().filter(|s| s.status == Status::AwaitingInput).count());
-            document().set_title(&if n > 0 { format!("({n}) po-k") } else { "po-k".into() });
+            document().set_title(&if n > 0 { format!("({n}) {title}") } else { title.clone() });
         });
         me.connect();
         me

@@ -199,6 +199,7 @@ let pok = po_k::server::start(po_k::server::Options {
     notify_url: None,                  // one ntfy topic hears every session
     client_hint: Some("Boxes connect by themselves.".into()),
     client_recheck: None,              // ask still_valid every minute
+    frame: None,                       // or the dashboard inside your page
 }).await?;
 let app = my_router.nest_service("/pok", pok.router());
 // … and on shutdown: pok.shutdown().await
@@ -217,6 +218,17 @@ let app = my_router.nest_service("/pok", pok.router());
 - `still_valid`: asked every minute while a box is connected; `false` lets it
   go.
 
+The dashboard can be a page of yours: give `frame` a `po_k::server::ui::Frame`.
+At every load of the page it returns a `PageFrame` for that request, or `None`
+for po-k's own page. `head` goes at the end of `<head>`, after po-k's
+stylesheet, in place of po-k's title and icon. This is where your title, your
+icon and a stylesheet that restyles the dashboard go; waiting sessions are
+counted in front of your title. `top` goes above the dashboard, which takes the
+rest of the window: your header and navigation, for example. Its inline scripts
+are allowed, and so are forms that post to your own site, such as a sign-out
+button. `<meta name="pok-name" content="…">` in `head` renames the link to the
+start page, which otherwise says "po-k".
+
 `TokenAuth` is the standalone behaviour. Clients connect with
 `link::run_until_mismatch`, which returns when the server runs another version,
 so a program that updates its binary in place can start again as the new one.
@@ -233,6 +245,12 @@ through `POK_WEB_DIST` (else `crates/pok-web/dist`).
 
 `mise run test` runs everything; the tests start no real Claude.
 `crates/po-k/tests/fixtures/stream/` holds recorded `claude -p` traffic.
+
+## Upgrading from 0.17
+
+Replace the binary on the server and on every box. A program that embeds po-k
+adds `frame` to its `Options`. The dashboard mounts into `<div id="pok">`
+instead of `<body>`.
 
 ## Upgrading from 0.15
 

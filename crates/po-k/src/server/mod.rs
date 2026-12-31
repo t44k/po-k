@@ -38,6 +38,8 @@ pub struct AppState {
     pub client_hint: Option<Arc<str>>,
     /// How often [`Auth::still_valid`] is asked about each connected box.
     pub client_recheck: Duration,
+    /// The embedding program's page around the dashboard; `None`: po-k's own.
+    pub frame: Option<Arc<dyn ui::Frame>>,
     background: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
@@ -56,6 +58,7 @@ impl AppState {
             hub: hub::Hub::new(),
             client_hint: None,
             client_recheck: Duration::from_secs(60),
+            frame: None,
             background: Default::default(),
         })
     }
@@ -96,6 +99,9 @@ pub struct Options {
     pub client_hint: Option<String>,
     /// See [`AppState::client_recheck`]; `None`: every minute.
     pub client_recheck: Option<Duration>,
+    /// Puts the dashboard into the embedding program's own page: its header
+    /// above, its title, icon and styles ([`ui::Frame`]). `None`: po-k's page.
+    pub frame: Option<Arc<dyn ui::Frame>>,
 }
 
 /// A running server, for a program that embeds it.
@@ -110,6 +116,7 @@ pub async fn start(opts: Options) -> Result<Server> {
     let db = db::open(&opts.db).await?;
     let mut state = AppState::with_auth(opts.auth, Config::default(), db).await?;
     state.client_hint = opts.client_hint.filter(|h| !h.trim().is_empty()).map(Arc::from);
+    state.frame = opts.frame;
     if let Some(every) = opts.client_recheck {
         state.client_recheck = every;
     }

@@ -62,6 +62,19 @@ impl Auth for Owners {
     }
 }
 
+/// The outer program's page around the dashboard, for somebody signed in.
+struct Around;
+
+impl po_k::server::ui::Frame for Around {
+    fn frame(&self, req: &Parts) -> Option<po_k::server::ui::PageFrame> {
+        let who = Owners::default().dashboard(req).ok()?;
+        Some(po_k::server::ui::PageFrame {
+            head: "<title>Sessions · outer</title><meta name=\"pok-name\" content=\"Sessions\">".into(),
+            top: format!("<header>the outer program, {}<form method=post action=/signout></form></header>", who.label),
+        })
+    }
+}
+
 struct World {
     dir: tempfile::TempDir,
     addr: SocketAddr,
@@ -94,6 +107,7 @@ impl World {
             notify_url: None,
             client_hint: Some("Boxes connect by themselves.".into()),
             client_recheck: Some(Duration::from_millis(300)),
+            frame: Some(Arc::new(Around)),
         })
         .await
         .unwrap();
@@ -216,6 +230,16 @@ async fn the_dashboard_works_under_the_prefix_and_shows_ones_own() {
     if page.contains("</head>") {
         assert!(page.contains(r#"<meta name="pok-login" content="/signin?next=/pok/" />"#), "{page}");
         assert!(page.contains(r#"<meta name="pok-client-hint" content="Boxes connect by themselves." />"#), "{page}");
+        assert!(page.contains("<title>po-k</title>") && !page.contains("the outer program"), "nobody signed in: po-k's own page");
+        // Signed in: the outer program's page, the dashboard below its header.
+        let r = w.http.get(format!("{base}/pok/")).header("cookie", "who=bob").send().await.unwrap();
+        let policy = r.headers()["content-security-policy"].to_str().unwrap().to_string();
+        let page = r.text().await.unwrap();
+        assert!(page.contains("<title>Sessions · outer</title>") && !page.contains("<title>po-k</title>"), "{page}");
+        assert!(page.contains(r#"<meta name="pok-client-hint""#), "po-k's settings stay: {page}");
+        let (header, root) = (page.find("<header>the outer program, bob").unwrap(), page.find(r#"<div id="pok">"#).unwrap());
+        assert!(header < root, "{page}");
+        assert!(policy.contains("form-action 'self'"), "{policy}");
     }
     let who = |cookie: &'static str| w.http.get(format!("{base}/pok/ui/session")).header("cookie", cookie).send();
     let v: Value = who("who=bob").await.unwrap().json().await.unwrap();
