@@ -229,6 +229,27 @@ are allowed, and so are forms that post to your own site, such as a sign-out
 button. `<meta name="pok-name" content="…">` in `head` renames the link to the
 start page, which otherwise says "po-k".
 
+The tools of `po-k mcp` can be served by the program itself, over its own
+transport or beside tools of its own (zirzen serves them over HTTP at its
+`/mcp`). `po_k::mcp::AgentTools` calls the API at a base URL with a token;
+`tool_list` answers `tools/list` and `call_tool` one `tools/call`:
+
+```rust
+use po_k::mcp::{AgentOptions, AgentTools};
+let tools = AgentTools::new(reqwest::Client::new(), AgentOptions {
+    base: "http://127.0.0.1:8080/pok".into(),  // where the API is mounted
+    token: callers_token,                     // what `Auth::api` sees
+    default_webhook: None,                    // `{url, secret_env | secret_file}`
+    default_meta: serde_json::Value::Null,
+});
+let list = tools.tool_list();                          // [{name, description, inputSchema}]
+let result = tools.call_tool("hosts", json!({})).await?; // {content, isError, structuredContent}
+```
+
+A failed HTTP call is a result with `isError: true` and a message for the
+model; `Err(ToolError)` is an unknown tool or arguments the call cannot use.
+`file_path` arguments are read on the machine that runs the tools.
+
 `TokenAuth` is the standalone behaviour. Clients connect with
 `link::run_until_mismatch`, which returns when the server runs another version,
 so a program that updates its binary in place can start again as the new one.
@@ -245,6 +266,11 @@ through `POK_WEB_DIST` (else `crates/pok-web/dist`).
 
 `mise run test` runs everything; the tests start no real Claude.
 `crates/po-k/tests/fixtures/stream/` holds recorded `claude -p` traffic.
+
+## Upgrading from 0.18
+
+Replace the binary on the server and on every box. Nothing changes for a
+standalone server; a program that embeds po-k can serve `po_k::mcp`'s tools.
 
 ## Upgrading from 0.17
 

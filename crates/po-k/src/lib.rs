@@ -11,6 +11,13 @@ pub mod cmd;
 pub mod config;
 pub mod defaults;
 mod mcp_stdio;
+
+/// The tools of `po-k mcp`, for a program that serves them itself: over
+/// another transport, or beside tools of its own.
+pub mod mcp {
+    pub use crate::cmd::mcp::{AgentOptions, AgentTools};
+    pub use crate::mcp_stdio::{text_result, ToolError, PROTOCOL_VERSION};
+}
 mod profile;
 pub mod server;
 mod systemd_install;

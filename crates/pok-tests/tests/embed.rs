@@ -315,3 +315,46 @@ async fn a_client_can_stop_when_the_server_runs_another_version() {
     let said = tokio::time::timeout(SOON, link::run_until_mismatch(client, url, "box:c:ann".into())).await.expect("it gives up");
     assert!(said.contains("version mismatch"), "{said}");
 }
+
+/// `po-k mcp`'s tools in the embedding program: built from `po_k::mcp`,
+/// calling the API under the prefix with a person's token, from a task of
+/// the program's own (the calls are `Send`).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_agent_tools_serve_an_embedder() {
+    use po_k::mcp::{AgentOptions, AgentTools};
+    let w = World::new().await;
+    let _a = w.start_box("a1", "ann", "a").await;
+    let _b = w.start_box("b1", "bob", "b").await;
+    eventually("both boxes", || async { (w.hosts("root").await.len() == 2).then_some(()) }).await;
+
+    let tools = |token: &str| {
+        Arc::new(AgentTools::new(
+            reqwest::Client::new(),
+            AgentOptions { base: format!("http://{}/pok/", w.addr), token: token.into(), ..Default::default() },
+        ))
+    };
+    let ann = tools("ann");
+    let names: Vec<String> = ann.tool_list().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+    assert_eq!(names.len(), 28, "{names:?}");
+    assert!(names.iter().any(|n| n == "create") && names.iter().any(|n| n == "ack"));
+
+    let call = |t: Arc<AgentTools>, name: &'static str, args: Value| tokio::spawn(async move { t.call_tool(name, args).await.unwrap() });
+    let hosts = call(ann.clone(), "hosts", json!({})).await.unwrap();
+    assert_eq!(hosts["isError"], false, "{hosts}");
+    let seen: Vec<&str> = hosts["structuredContent"]["items"].as_array().unwrap().iter().map(|h| h["host"].as_str().unwrap()).collect();
+    assert_eq!(seen, ["a1"]);
+
+    let made = call(ann.clone(), "create", json!({ "host": "a1", "cwd": w.cwd(), "prompt": "echo hi", "wake": false })).await.unwrap();
+    assert_eq!(made["isError"], false, "{made}");
+    let sid = made["structuredContent"]["session_id"].as_str().unwrap().to_string();
+    let waited = call(ann.clone(), "wait", json!({ "host": "a1", "session_id": sid, "since": 0, "timeout": 20 })).await.unwrap();
+    assert_eq!(waited["structuredContent"]["status"], "idle", "{waited}");
+
+    // the hub stays the whole fleet's, and bob does not see ann's box
+    let watches = call(ann.clone(), "watches", json!({})).await.unwrap();
+    assert_eq!(watches["isError"], true, "{watches}");
+    let bobs = call(tools("bob"), "status", json!({ "host": "a1", "session_id": sid })).await.unwrap();
+    assert_eq!(bobs["isError"], true, "{bobs}");
+    assert!(tools("root").call_tool("watches", json!({})).await.unwrap()["isError"] == false);
+    assert!(matches!(ann.call_tool("nope", json!({})).await, Err(po_k::mcp::ToolError::UnknownTool(_))));
+}

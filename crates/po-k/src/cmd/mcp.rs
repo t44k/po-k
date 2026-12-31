@@ -40,12 +40,56 @@ pub struct Args {
     pub meta: Option<String>,
 }
 
+/// The tools of `po-k mcp`. A program that serves MCP itself (over HTTP, or
+/// beside tools of its own) builds them with [`AgentTools::new`] and asks
+/// [`AgentTools::tool_list`] and [`AgentTools::call_tool`].
 pub struct AgentTools {
     http: reqwest::Client,
     base: String,
     token: String,
     default_webhook: Option<Value>,
     default_meta: Value,
+}
+
+/// What [`AgentTools`] calls, and with what.
+#[derive(Debug, Clone, Default)]
+pub struct AgentOptions {
+    /// Base URL of the server's API: `http://127.0.0.1:13658`, or the prefix
+    /// an embedding program mounts it under (`https://me.example/pok`).
+    pub base: String,
+    /// The bearer token every call carries.
+    pub token: String,
+    /// The webhook (`{url, secret_env | secret_file}`) of `create` with
+    /// `wake`, `watch` and `connect` when a call names none.
+    pub default_webhook: Option<Value>,
+    /// The routing meta of those calls when a call has none (`Value::Null`:
+    /// none).
+    pub default_meta: Value,
+}
+
+impl AgentTools {
+    pub fn new(http: reqwest::Client, options: AgentOptions) -> Self {
+        Self {
+            http,
+            base: options.base.trim_end_matches('/').to_string(),
+            token: options.token,
+            default_webhook: options.default_webhook,
+            default_meta: options.default_meta,
+        }
+    }
+
+    /// The MCP tool descriptors (`{name, description, inputSchema}`), as
+    /// `tools/list` answers them.
+    pub fn tool_list(&self) -> Vec<Value> {
+        McpTools::tools(self)
+    }
+
+    /// One `tools/call`: the result object (`content`, `isError`,
+    /// `structuredContent`). A failed HTTP call is a result with `isError`;
+    /// `Err` is an unknown tool or arguments the call cannot use.
+    pub async fn call_tool(&self, name: &str, args: Value) -> Result<Value, ToolError> {
+        McpTools::call(self, name, args).await
+    }
 }
 
 fn s(v: &Value, key: &str) -> Result<String, ToolError> {
@@ -492,13 +536,7 @@ pub async fn run(args: Args) -> Result<()> {
         .connect_timeout(Duration::from_secs(3))
         .build()
         .context("building http client")?;
-    let tools = AgentTools {
-        http,
-        base: args.url.trim_end_matches('/').to_string(),
-        token,
-        default_webhook,
-        default_meta,
-    };
+    let tools = AgentTools::new(http, AgentOptions { base: args.url, token, default_webhook, default_meta });
     eprintln!("po-k mcp: serving {} tools against {}", tools.tools().len(), tools.base);
     mcp_stdio::serve(tools).await
 }
