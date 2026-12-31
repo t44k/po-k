@@ -1,5 +1,5 @@
 //! Bare `po-k` / `po-k connect` — the client: connect this box to a server and
-//! run the Claude Code sessions it asks for.
+//! run the Claude Code and Grok Build sessions it asks for.
 
 use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
@@ -20,6 +20,9 @@ pub struct Args {
     /// The Claude Code executable (default `claude`).
     #[arg(long, env = "POK_CLAUDE")]
     pub claude: Option<String>,
+    /// The Grok Build executable (default `grok`).
+    #[arg(long, env = "POK_GROK")]
+    pub grok: Option<String>,
     /// Config file (default ~/.config/po-k/po-k.yaml; missing = defaults).
     #[arg(long, env = "POK_CONFIG")]
     pub config: Option<PathBuf>,
@@ -79,12 +82,13 @@ pub async fn run(args: Args) -> Result<()> {
     let token = config::token(&cfg, args.token.as_deref(), false).context("the client needs the server's token (copy its token file, or set POK_TOKEN)")?;
     let host = host_name(args.name.as_deref(), &cfg.client.name)?;
     let claude = args.claude.clone().unwrap_or_else(|| cfg.client.claude.clone());
+    let grok = args.grok.clone().unwrap_or_else(|| cfg.client.grok.clone());
     let state_dir = args.state_dir.clone().unwrap_or_else(|| config::expand_path(defaults::STATE_DIR));
 
     if std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.is_empty()) {
         tracing::warn!("ANTHROPIC_API_KEY is set: `claude -p` bills that key instead of a subscription login. Unset it if that is not intended.");
     }
-    let client = Client::open(Options { host: host.clone(), state_dir, claude: config::expand_path(&claude) })?;
+    let client = Client::open(Options { host: host.clone(), state_dir, claude: config::expand_path(&claude), grok: config::expand_path(&grok) })?;
     tracing::info!(%host, server = %url, version = crate::version::VERSION, sessions = client.sessions().len(), "po-k client starting");
     let probe = client.clone();
     tokio::spawn(async move { probe.probe().await });

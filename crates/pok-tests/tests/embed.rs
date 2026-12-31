@@ -125,7 +125,7 @@ impl World {
     /// A box that calls itself `wrong-name`: the server names it.
     async fn start_box(&self, name: &str, owner: &str, state: &str) -> Box_ {
         let state_dir = self.dir.path().join(state);
-        let client = Client::open(Options { host: "wrong-name".into(), state_dir: state_dir.clone(), claude: env!("CARGO_BIN_EXE_fake-claude").into() }).unwrap();
+        let client = Client::open(Options { host: "wrong-name".into(), state_dir: state_dir.clone(), claude: env!("CARGO_BIN_EXE_fake-claude").into(), grok: env!("CARGO_BIN_EXE_fake-grok").into() }).unwrap();
         let url = link::ws_url(&format!("http://{}/pok", self.addr)).unwrap();
         let link = tokio::spawn(link::run(client.clone(), url, format!("box:{name}:{owner}")));
         Box_ { client, link }
@@ -310,7 +310,7 @@ async fn a_withdrawn_box_is_let_go_and_its_name_can_change_hands() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_can_stop_when_the_server_runs_another_version() {
     let w = World::new().await;
-    let client = Client::open(Options { host: "c".into(), state_dir: w.dir.path().join("c"), claude: "/bin/false".into() }).unwrap();
+    let client = Client::open(Options { host: "c".into(), state_dir: w.dir.path().join("c"), claude: "/bin/false".into(), grok: "/bin/false".into() }).unwrap();
     let url = link::ws_url(&format!("http://{}/old", w.addr)).unwrap();
     let said = tokio::time::timeout(SOON, link::run_until_mismatch(client, url, "box:c:ann".into())).await.expect("it gives up");
     assert!(said.contains("version mismatch"), "{said}");

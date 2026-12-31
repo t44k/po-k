@@ -15,7 +15,7 @@ const INBOX: &str = ".po-k-inbox";
 /// `(status, message)` of a refused file.
 pub type Refused = (u16, String);
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Saved {
     pub name: String,
     pub path: PathBuf,
@@ -24,6 +24,13 @@ pub struct Saved {
     image: Option<(&'static str, String)>,
     /// Where the conversation keeps a copy of the picture, see `images.rs`.
     pub image_id: Option<String>,
+}
+
+impl Saved {
+    /// `(media type, base64)` if the agent can look at the picture directly.
+    pub fn image_for_grok(&self) -> Option<(&'static str, &str)> {
+        self.image.as_ref().map(|(t, d)| (*t, d.as_str()))
+    }
 }
 
 /// The name becomes a path and a line in the prompt.

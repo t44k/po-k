@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 rust-version.workspace = true
-description = "Run Claude Code sessions on any of your machines from one server: web dashboard, HTTP API, MCP front-end for agents."
+description = "Run Claude Code and Grok Build sessions on any of your machines from one server: web dashboard, HTTP API, MCP front-end for agents."
 
 [lib]
 name = "po_k"

@@ -29,14 +29,14 @@ impl Role {
     }
     fn description(self) -> &'static str {
         match self {
-            Role::Server => "po-k server: dashboard and API for Claude Code sessions",
-            Role::Client => "po-k client: runs Claude Code sessions on this box",
+            Role::Server => "po-k server: dashboard and API for Claude Code and Grok Build sessions",
+            Role::Client => "po-k client: runs Claude Code and Grok Build sessions on this box",
         }
     }
 }
 
 /// `path` is the `PATH` of whoever installs. The client needs it: a service
-/// starts with a bare one, where neither `claude` nor the tools it runs are.
+/// starts with a bare one, where neither `claude`, `grok`, nor the tools they run are.
 pub fn unit_text(exe_path: &Path, role: Role, path: Option<&str>) -> String {
     let exe = exe_path.display();
     let env = match (role, path) {

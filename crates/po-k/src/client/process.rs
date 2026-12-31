@@ -32,6 +32,9 @@ const NESTED_ENV: &[&str] = &[
     "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
     "CLAUDE_EFFORT",
     "CLAUDE_PID",
+    "GROK_SESSION_ID",
+    "CURSOR_AGENT",
+    "CURSOR_CONVERSATION_ID",
     // The fleet token opens every box; sessions have no business with it.
     "POK_TOKEN",
 ];
@@ -101,6 +104,33 @@ pub fn args(spec: &SessionSpec, files: &Files) -> Vec<OsString> {
     a
 }
 
+/// `grok agent stdio`, with the session's model, effort and permission mode.
+pub fn grok_args(spec: &SessionSpec, files: &Files) -> Vec<OsString> {
+    let mut a: Vec<OsString> = ["--no-auto-update"].into_iter().map(Into::into).collect();
+    let mut flag = |name: &str, value: &std::ffi::OsStr| {
+        a.push(name.into());
+        a.push(value.into());
+    };
+    flag("--model", spec.model().as_ref());
+    flag("--effort", spec.effort().as_ref());
+    flag("--permission-mode", spec.permission_mode().as_ref());
+    flag("--cwd", spec.request.cwd.as_ref());
+    if matches!(spec.permission_mode(), "bypassPermissions" | "dontAsk") {
+        a.push("--always-approve".into());
+    }
+    if let Some(p) = &files.system_prompt {
+        if let Ok(text) = std::fs::read_to_string(p) {
+            if !text.trim().is_empty() {
+                a.push("--rules".into());
+                a.push(text.into());
+            }
+        }
+    }
+    a.push("agent".into());
+    a.push("stdio".into());
+    a
+}
+
 pub enum FromClaude {
     Message(Value),
     /// Stdout closed: the process is gone or going.
@@ -125,8 +155,8 @@ impl Exit {
     pub fn describe(&self) -> String {
         let code = self.code.map(|c| format!("exit code {c}")).unwrap_or_else(|| "killed by a signal".into());
         match self.stderr.trim() {
-            "" => format!("claude exited ({code})"),
-            e => format!("claude exited ({code}): {e}"),
+            "" => format!("the agent exited ({code})"),
+            e => format!("the agent exited ({code}): {e}"),
         }
     }
 }
@@ -247,23 +277,40 @@ fn signal(pid: u32, sig: nix::sys::signal::Signal) {
 /// Stop a `claude` a previous client left behind. The pid may belong to
 /// something else by now, so its command line must name our session.
 pub async fn reap_leftover(pid: u32, cc_session_id: &str) {
-    if !is_session_process(pid, cc_session_id).await {
+    reap_if(pid, cc_session_id, false).await;
+}
+
+/// Same as [`reap_leftover`], for a Grok Build `agent stdio` process whose
+/// command line does not carry the session id.
+pub async fn reap_grok_leftover(pid: u32) {
+    reap_if(pid, "", true).await;
+}
+
+async fn reap_if(pid: u32, cc_session_id: &str, grok: bool) {
+    if !is_ours(pid, cc_session_id, grok).await {
         return;
     }
-    tracing::warn!(pid, cc_session_id, "stopping a claude process left over from a previous client");
+    tracing::warn!(pid, cc_session_id, grok, "stopping an agent process left over from a previous client");
     signal(pid, nix::sys::signal::Signal::SIGTERM);
     for _ in 0..50 {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        if !is_session_process(pid, cc_session_id).await {
+        if !is_ours(pid, cc_session_id, grok).await {
             return;
         }
     }
     signal(pid, nix::sys::signal::Signal::SIGKILL);
 }
 
-async fn is_session_process(pid: u32, cc_session_id: &str) -> bool {
+async fn is_ours(pid: u32, cc_session_id: &str, grok: bool) -> bool {
     let out = Command::new("ps").args(["-ww", "-o", "args=", "-p", &pid.to_string()]).output().await;
-    out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(cc_session_id))
+    out.is_ok_and(|o| {
+        let args = String::from_utf8_lossy(&o.stdout);
+        if grok {
+            args.contains("stdio") && (args.contains("agent") || args.contains("fake-grok"))
+        } else {
+            args.contains(cc_session_id)
+        }
+    })
 }
 
 #[cfg(test)]
@@ -329,7 +376,7 @@ mod tests {
         assert!(matches!(p.out.recv().await, Some(FromClaude::Closed)));
         let e = p.exited().await;
         assert_eq!(e.code, Some(3));
-        assert_eq!(e.describe(), "claude exited (exit code 3): broken");
+        assert_eq!(e.describe(), "the agent exited (exit code 3): broken");
     }
 
     #[tokio::test]

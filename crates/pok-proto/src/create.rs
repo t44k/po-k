@@ -10,11 +10,18 @@ use schemars::JsonSchema;
 
 /// What a create request gets when it leaves these fields out.
 pub const DEFAULT_MODEL: &str = "fable";
+pub const DEFAULT_GROK_MODEL: &str = "grok-4.7";
 pub const DEFAULT_EFFORT: &str = "xhigh";
 pub const DEFAULT_PERMISSION_MODE: &str = "bypassPermissions";
+/// Claude Code, unless the create request asks for Grok Build.
+pub const BACKEND_CLAUDE: &str = "claude";
+pub const BACKEND_GROK: &str = "grok";
+pub const BACKENDS: &[&str] = &[BACKEND_CLAUDE, BACKEND_GROK];
 
 /// `--effort` values Claude Code accepts.
 pub const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+/// `--effort` values Grok Build accepts.
+pub const GROK_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 /// `--permission-mode` values Claude Code accepts.
 pub const PERMISSION_MODES: &[&str] =
     &["default", "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto", "manual"];
@@ -82,6 +89,23 @@ pub struct CreateRequest {
     /// Files that go with the first prompt.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<Attachment>,
+    /// Which agent runs the session: `claude` (default) or `grok`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+}
+
+impl CreateRequest {
+    /// `claude` or `grok`. Unknown values are caught by [`Self::check`].
+    pub fn backend(&self) -> &str {
+        match self.backend.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(BACKEND_GROK) => BACKEND_GROK,
+            _ => BACKEND_CLAUDE,
+        }
+    }
+
+    pub fn is_grok(&self) -> bool {
+        self.backend() == BACKEND_GROK
+    }
 }
 
 impl CreateRequest {
@@ -107,9 +131,18 @@ impl CreateRequest {
                 }
             }
         }
+        if let Some(backend) = &self.backend {
+            if !BACKENDS.contains(&backend.as_str()) {
+                return Err(format!("backend {backend:?} is not one of {BACKENDS:?}"));
+            }
+        }
+        if self.is_grok() && !self.plugins.is_empty() {
+            return Err("plugins are for Claude Code sessions".into());
+        }
         if let Some(effort) = &self.effort {
-            if !EFFORTS.contains(&effort.as_str()) {
-                return Err(format!("effort {effort:?} is not one of {EFFORTS:?}"));
+            let allowed = if self.is_grok() { GROK_EFFORTS } else { EFFORTS };
+            if !allowed.contains(&effort.as_str()) {
+                return Err(format!("effort {effort:?} is not one of {allowed:?}"));
             }
         }
         if let Some(pm) = &self.permission_mode {
@@ -297,6 +330,8 @@ mod tests {
             (r#"{"cwd":"/t","model":"--dangerously"}"#, "model"),
             (r#"{"cwd":"/t","agent":"-x"}"#, "agent"),
             (r#"{"cwd":"/t","effort":"extreme"}"#, "effort"),
+            (r#"{"cwd":"/t","backend":"gemini"}"#, "backend"),
+            (r#"{"cwd":"/t","backend":"grok","plugins":["/p"]}"#, "plugins"),
             (r#"{"cwd":"/t","permission_mode":"yolo"}"#, "permission_mode"),
             (r#"{"cwd":"/t","add_dirs":["rel"]}"#, "add_dirs"),
             (r#"{"cwd":"/t","plugins":["rel/plugin"]}"#, "plugins"),

@@ -1,4 +1,4 @@
-//! The client: runs Claude Code sessions on this box for one `po-k serve`.
+//! The client: runs Claude Code and Grok Build sessions on this box for one `po-k serve`.
 //!
 //! It dials out ([`link`]) and waits for commands. Sessions live in
 //! `<state>/sessions/<sid>/` and belong to the box: without a server they keep
@@ -14,6 +14,7 @@ use std::time::Duration;
 
 pub mod autopilot;
 pub mod files;
+pub mod grok;
 pub mod images;
 pub mod link;
 pub mod log;
@@ -41,6 +42,8 @@ pub struct Options {
     pub state_dir: PathBuf,
     /// The `claude` executable.
     pub claude: PathBuf,
+    /// The `grok` executable.
+    pub grok: PathBuf,
 }
 
 pub struct Client {
@@ -111,7 +114,7 @@ impl Client {
             let log = log::EventLog::open(&dir.join("events.jsonl"))?;
             (None, Arc::new(Shared { info: Mutex::new(spec.info(0)), log: Mutex::new(log), dir: dir.into() }))
         } else {
-            let h = session::open(spec, dir.into(), self.opts.claude.clone(), self.uplink.clone())?;
+            let h = session::open(spec, dir.into(), self.opts.claude.clone(), self.opts.grok.clone(), self.uplink.clone())?;
             let shared = h.shared.clone();
             (Some(h), shared)
         };
@@ -134,12 +137,12 @@ impl Client {
         self.sessions.lock().unwrap().get(sid).filter(|e| e.ready).map(|e| e.shared.clone())
     }
 
-    /// Ask Claude Code for its version, models and login, without a prompt.
+    /// Ask Claude Code and Grok Build for version, models and login, without a prompt.
     pub async fn probe(&self) {
-        let result = probe(&self.opts.claude).await;
+        let claude = probe(&self.opts.claude).await;
         {
             let mut i = self.info.lock().unwrap();
-            match result {
+            match claude {
                 Ok(v) => {
                     i.claude_version = v.get("claude_code_version").and_then(Value::as_str).map(str::to_string);
                     i.models = models(&v);
@@ -155,6 +158,21 @@ impl Client {
                     tracing::error!(error = %e, "Claude Code cannot be used on this box");
                     i.claude_error = Some(e);
                 }
+            }
+        }
+        match probe_grok(&self.opts.grok).await {
+            Ok(v) => {
+                let mut i = self.info.lock().unwrap();
+                i.grok_version = grok::version_from_init(&v).or_else(|| v.get("version").and_then(Value::as_str).map(str::to_string));
+                i.grok_models = grok::models_from_init(&v);
+                i.grok_error = None;
+                i.grok_auth = Some(if std::env::var("XAI_API_KEY").is_ok_and(|k| !k.is_empty()) { "api_key" } else { "login" }.into());
+                tracing::info!(version = i.grok_version, "Grok Build is ready");
+            }
+            Err(e) => {
+                let e = format!("{e:#}");
+                tracing::error!(error = %e, "Grok Build cannot be used on this box");
+                self.info.lock().unwrap().grok_error = Some(e);
             }
         }
         self.uplink.host();
@@ -227,7 +245,7 @@ impl Client {
             }
             let opened = create_private_dir(&dir)
                 .and_then(|_| spec.save(&dir))
-                .and_then(|_| session::open(spec, dir.clone(), self.opts.claude.clone(), self.uplink.clone()));
+                .and_then(|_| session::open(spec, dir.clone(), self.opts.claude.clone(), self.opts.grok.clone(), self.uplink.clone()));
             let handle = match opened {
                 Ok(h) => h,
                 Err(e) => return Reply::error(500, format!("{e:#}")),
@@ -239,7 +257,7 @@ impl Client {
 
         let started = tokio::time::timeout(START_TIMEOUT, handle.start())
             .await
-            .unwrap_or_else(|_| Reply::error(504, format!("claude did not answer within {} s", START_TIMEOUT.as_secs())));
+            .unwrap_or_else(|_| Reply::error(504, format!("the agent did not answer within {} s", START_TIMEOUT.as_secs())));
         if !started.is_ok() {
             handle.shutdown().await;
             self.sessions.lock().unwrap().remove(&sid);
@@ -279,7 +297,7 @@ impl Client {
         }
     }
 
-    /// Stop every `claude` process; the sessions stay on disk.
+    /// Stop every agent process; the sessions stay on disk.
     pub async fn shutdown(&self) {
         let handles: Vec<Handle> = self.sessions.lock().unwrap().values().filter_map(|e| e.handle.clone()).collect();
         futures::future::join_all(handles.iter().map(Handle::shutdown)).await;
@@ -334,6 +352,66 @@ async fn probe(claude: &Path) -> Result<Value> {
                 Some("success") => Ok(m["response"]["response"].clone()),
                 _ => anyhow::bail!("{}", m["response"]["error"].as_str().unwrap_or("claude refused to initialize")),
             }
+        }
+    }
+}
+
+async fn probe_grok(grok: &Path) -> Result<Value> {
+    use process::{FromClaude, Process};
+    let args = ["--no-auto-update", "agent", "stdio"].map(Into::into);
+    let mut p = Process::spawn(grok, "/", &args)?;
+    p.write(&grok::request(1, "initialize", grok::initialize_params()));
+    let answer = tokio::time::timeout(START_TIMEOUT, async {
+        loop {
+            match p.out.recv().await {
+                Some(FromClaude::Message(m)) if m.get("id") == Some(&json!(1)) => return Some(m),
+                Some(FromClaude::Message(_)) => {}
+                _ => return None,
+            }
+        }
+    })
+    .await;
+    match answer {
+        Err(_) => {
+            p.terminate().await;
+            anyhow::bail!("grok did not answer within {} s", START_TIMEOUT.as_secs())
+        }
+        Ok(None) => anyhow::bail!("{}", p.exited().await.describe()),
+        Ok(Some(m)) => {
+            if let Some(e) = grok::rpc_error(&m) {
+                p.terminate().await;
+                anyhow::bail!("{e}");
+            }
+            let mut init = m.get("result").cloned().unwrap_or(json!({}));
+            if let Some(method) = grok::auth_method(&init) {
+                p.write(&grok::request(2, "authenticate", json!({ "methodId": method, "_meta": { "headless": true } })));
+                let auth = tokio::time::timeout(START_TIMEOUT, async {
+                    loop {
+                        match p.out.recv().await {
+                            Some(FromClaude::Message(m)) if m.get("id") == Some(&json!(2)) => return Some(m),
+                            Some(FromClaude::Message(_)) => {}
+                            _ => return None,
+                        }
+                    }
+                })
+                .await;
+                match auth {
+                    Ok(Some(a)) if grok::rpc_error(&a).is_none() => {}
+                    Ok(Some(a)) => {
+                        p.terminate().await;
+                        anyhow::bail!("{}", grok::rpc_error(&a).unwrap_or_else(|| "grok refused to authenticate".into()));
+                    }
+                    _ => {
+                        p.terminate().await;
+                        anyhow::bail!("grok did not authenticate");
+                    }
+                }
+            }
+            p.terminate().await;
+            if init.get("models").is_none() && init.pointer("/_meta/models").is_none() {
+                init["models"] = json!([{ "id": pok_proto::DEFAULT_GROK_MODEL, "name": "Grok 4.7" }]);
+            }
+            Ok(init)
         }
     }
 }
@@ -398,7 +476,7 @@ mod tests {
     #[tokio::test]
     async fn one_client_per_state_dir_and_a_stable_instance() {
         let d = tempfile::tempdir().unwrap();
-        let opts = Options { host: "a".into(), state_dir: d.path().into(), claude: "/nonexistent".into() };
+        let opts = Options { host: "a".into(), state_dir: d.path().into(), claude: "/nonexistent".into(), grok: "/nonexistent".into() };
         let a = Client::open(opts.clone()).unwrap();
         assert!(Client::open(opts.clone()).is_err_and(|e| e.to_string().contains("already running")));
         let id = a.instance.clone();
@@ -407,6 +485,7 @@ mod tests {
         assert_eq!(b.instance, id);
         b.probe().await;
         assert!(b.info().claude_error.unwrap().contains("/nonexistent"));
+        assert!(b.info().grok_error.unwrap().contains("/nonexistent"));
         let r = b.execute(Command::Send { sid: "x".into(), text: "hi".into(), files: vec![] }).await;
         assert_eq!(r.status, 404);
         let cwd = d.path().join("work").display().to_string();

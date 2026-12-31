@@ -20,7 +20,7 @@ server:
   notify_url: ""
 
 # Only for the client (`po-k`). Overrides: POK_SERVER / --server,
-# POK_NAME / --name, POK_CLAUDE / --claude.
+# POK_NAME / --name, POK_CLAUDE / --claude, POK_GROK / --grok.
 client:
   # Where `po-k serve` runs, e.g. ws://myserver:13658 or wss://pok.example.com
   server_url: ""
@@ -28,3 +28,5 @@ client:
   name: ""
   # The Claude Code executable.
   claude: claude
+  # The Grok Build executable.
+  grok: grok

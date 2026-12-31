@@ -28,13 +28,13 @@ pub fn Home() -> impl IntoView {
                 }.into_any(),
                 (true, _) => view! {
                     <h1>"No box is connected yet"</h1>
-                    <p>"Run this on every machine where Claude should work. It needs the same access token, as "
+                    <p>"Run this on every machine where an agent should work. It needs the same access token, as "
                         <code>"POK_TOKEN"</code>" or in "<code>"~/.config/po-k/auth.token"</code>"."</p>
                     <pre>{command.clone()}</pre>
                 }.into_any(),
                 (_, false) => view! {
                     <h1>"Nothing is running"</h1>
-                    <p>"Start a session, and Claude Code gets to work in a directory on one of your boxes."</p>
+                    <p>"Start a session, and Claude Code or Grok Build gets to work in a directory on one of your boxes."</p>
                     <p><a class="button primary" href=Route::New { host: None, cwd: None }.href()>"New session"</a></p>
                 }.into_any(),
                 _ => view! {
@@ -79,10 +79,12 @@ pub fn Host(name: String) -> impl IntoView {
                 };
                 view! {
                     {h.info.claude_error.clone().map(|e| view! { <p class="error" role="alert">"Claude Code cannot be used here: "{e}</p> })}
+                    {h.info.grok_error.clone().map(|e| view! { <p class="error" role="alert">"Grok Build cannot be used here: "{e}</p> })}
                     <dl class="facts">
                         <dt>"Connection"</dt>
                         <dd>{if h.connected { "connected".to_string() } else { format!("offline, last seen {}", h.last_seen_at.as_deref().map(when).unwrap_or_default()) }}</dd>
                         <dt>"Claude Code"</dt><dd>{h.info.claude_version.clone().unwrap_or("unknown".into())}</dd>
+                        <dt>"Grok Build"</dt><dd>{h.info.grok_version.clone().unwrap_or("unknown".into())}</dd>
                         <dt>"Usage goes to"</dt><dd>{auth}</dd>
                         <dt>"System"</dt><dd>{h.info.os.clone()}</dd>
                     </dl>

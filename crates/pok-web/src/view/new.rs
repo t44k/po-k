@@ -50,7 +50,7 @@ pub fn New(host: Option<String>, cwd: Option<String>) -> impl IntoView {
 
     let dir = RwSignal::new(cwd.unwrap_or_else(|| "~/".into()));
     let (prompt, name, system_prompt) = (RwSignal::new(String::new()), RwSignal::new(String::new()), RwSignal::new(String::new()));
-    let (model, effort, mode, profile) = (RwSignal::new(String::new()), RwSignal::new(String::new()), RwSignal::new(String::new()), RwSignal::new(String::new()));
+    let (model, effort, mode, profile, backend) = (RwSignal::new(String::new()), RwSignal::new(String::new()), RwSignal::new(String::new()), RwSignal::new(String::new()), RwSignal::new(String::new()));
     let (skills, autopilot) = (RwSignal::new(true), RwSignal::new(false));
     let (rounds, hours) = (RwSignal::new("24".to_string()), RwSignal::new("8".to_string()));
     let next_round = RwSignal::new(NEXT_ROUND.to_string());
@@ -131,6 +131,7 @@ pub fn New(host: Option<String>, cwd: Option<String>) -> impl IntoView {
             prompt: optional(&prompt.get_untracked()),
             files: Files::attachments(&files.list.get_untracked()),
             slash_commands: skills.get_untracked(),
+            backend: optional(&backend.get_untracked()),
             ..Default::default()
         };
         if autopilot.get_untracked() {
@@ -171,6 +172,14 @@ pub fn New(host: Option<String>, cwd: Option<String>) -> impl IntoView {
                             }).collect_view()}
                         </select>
                         {move || info.with(|i| i.claude_error.clone()).map(|e| view! { <p class="error">"Claude Code cannot be used there: "{e}</p> })}
+                        {move || info.with(|i| i.grok_error.clone()).map(|e| view! { <p class="error">"Grok Build cannot be used there: "{e}</p> })}
+                    </div>
+                    <div class="field">
+                        <label for="backend">"Agent"</label>
+                        <select id="backend" bind:value=backend>
+                            <option value="">"Claude Code"</option>
+                            <option value="grok">"Grok Build"</option>
+                        </select>
                     </div>
                     <div class="field">
                         <label for="dir">"Directory"</label>
@@ -185,7 +194,7 @@ pub fn New(host: Option<String>, cwd: Option<String>) -> impl IntoView {
                     </div>
                     <DropArea files class="field">
                         <label for="prompt">"First message"</label>
-                        <textarea id="prompt" rows="4" placeholder="What should Claude do? You can also send it later." bind:value=prompt on:paste=move |e| files.on_paste(e)></textarea>
+                        <textarea id="prompt" rows="4" placeholder="What should the agent do? You can also send it later." bind:value=prompt on:paste=move |e| files.on_paste(e)></textarea>
                         <Chips files />
                         <div class="actions"><AttachButton files /></div>
                     </DropArea>
@@ -193,8 +202,14 @@ pub fn New(host: Option<String>, cwd: Option<String>) -> impl IntoView {
                         <div class="field">
                             <label for="model">"Model"</label>
                             <select id="model" bind:value=model>
-                                <option value="">{move || leave(|p| p.model.clone(), DEFAULT_MODEL)}</option>
-                                {move || info.with(|i| i.models.iter().map(|m| view! { <option value=m.value.clone() title=m.description.clone()>{m.name.clone()}</option> }).collect_view())}
+                                <option value="">{move || leave(|p| p.model.clone(), if backend.get() == "grok" { pok_proto::DEFAULT_GROK_MODEL } else { DEFAULT_MODEL })}</option>
+                                {move || {
+                                    let grok = backend.get() == "grok";
+                                    info.with(|i| {
+                                        let models = if grok { &i.grok_models } else { &i.models };
+                                        models.iter().map(|m| view! { <option value=m.value.clone() title=m.description.clone()>{m.name.clone()}</option> }).collect_view()
+                                    })
+                                }}
                             </select>
                         </div>
                         <div class="field">
