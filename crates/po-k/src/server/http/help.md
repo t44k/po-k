@@ -10,13 +10,14 @@ defaults).
 
 - **Base URL** — `http://<server>:13658` (config `server.bind`).
 - **Auth** — every route except `GET /health`, `GET /help`, `GET /docs` needs
-  `Authorization: Bearer <token>`. One token for the whole fleet
-  (`~/.config/po-k/auth.token`).
+  `Authorization: Bearer <token>`, the job socket `GET /agent` included. One
+  token for the whole fleet (`~/.config/po-k/auth.token`).
 - **Inside another program** — a program that embeds po-k (under a prefix such
   as `/pok`) decides who you are, and may show you only your own boxes. The
   others then answer `404` as if they did not exist, sessions included, and
   `POST /hosts`, `/watches`, `/notifications` and `wake`/`webhook`/`meta` on
-  create answer `403`: `/wait` and the event streams take their place.
+  create answer `403`: the job socket (`GET /agent`), `/wait` and the event
+  streams take their place.
 - **Bodies** — JSON; `Content-Type` is not required. Bad fields give
   `400 {"error": "..."}` naming the field.
 - **Boxes** — a box is known by the name its client reports: its host name in
@@ -331,9 +332,81 @@ too. Agents should use watches instead.
 
 ---
 
+## Job socket
+
+### `GET /agent`
+A WebSocket that an agent runtime opens and keeps open to follow the sessions
+it started: no webhook into it, no polling (job socket, version 1). A *job* is
+a session; its id is the `session_id`. It carries states, not events: each
+watched job's state right after the watch, and again whenever it changes. After
+any interruption, connect again and watch again, and you have the truth: nothing
+is stored, acknowledged or replayed. Create sessions with `"wake": false` then.
+
+- **Login** — `Authorization: Bearer <token>`, as for the API; without it `401`
+  before the upgrade. A login that sees only some boxes is welcome: the others'
+  sessions are `unknown`. The login is asked again every minute; once it is no
+  longer valid the server sends `refused` and closes. No `x-pok-version` needed.
+- **Frames** — text, one JSON object each, at most 1 MB. Unknown fields and
+  unknown types are ignored.
+- **Heartbeat** — both sides ping every 15 s. After 45 s without any frame from
+  the client the server drops the connection, and its watches with it.
+
+Client to server:
+
+```json
+{"type": "hello", "proto": 1, "client": "synoo 0.1.0"}
+{"type": "watch", "jobs": ["<sid>", "<sid>"]}
+{"type": "unwatch", "jobs": ["<sid>"]}
+{"type": "cancel", "id": 7, "job": "<sid>"}
+```
+
+`hello` comes first: anything else first, or another `proto`, is answered with
+`refused`, and the connection closes. `watch` adds to the connection's jobs, at
+most 1000 (more: `refused` and close); watching a job again sends its state
+again. `cancel` does what `POST /sessions/{id}/interrupt` does: the current turn
+stops, the session and its history stay.
+
+Server to client:
+
+```json
+{"type": "hello", "proto": 1, "server": "po-k 0.20.0"}
+{"type": "job", "job": "<sid>", "state": "needs_input", "cursor": 19, "online": true, "host": "box-1", "name": "api",
+ "detail": {"kind": "user_question", "seq": 19, "ts": "...", "payload": {"request_id": "...", "questions": [...]}}}
+{"type": "job", "job": "<sid>", "state": "needs_input", "cursor": 19, "online": false, "offline_since": "2027-01-01T12:00:00Z", "host": "box-1", "name": "api", "detail": {...}}
+{"type": "result", "id": 7, "ok": false, "error": "host \"box-1\" is not connected (last seen ...)"}
+{"type": "refused", "error": "protocol 2 is not supported; this server speaks 1"}
+```
+
+| `state` | session status | meaning |
+|---|---|---|
+| `working` | `working` | a turn runs, or a prompt is queued |
+| `needs_input` | `awaiting_input` | a question or permission request is open, or a turn was cut off |
+| `finished` | `idle` | done; it takes the next prompt |
+| `ended` | `ended` | deleted |
+| `unknown` | | no such session, its box no longer has it, or this login may not see it; `cursor` 0, `online` false |
+
+- `cursor` is the boundary cursor (`boundary_cursor` of `/status`): the seq of
+  the event that decides the state. It grows with every new `needs_input`,
+  `finished` or `ended` and survives restarts: remember the last one you acted
+  on. A session nothing has happened in yet is `finished` with `cursor` 0.
+- `online` says whether the session's box is connected, and changes at once;
+  `offline_since` says since when (after a restart of the server: since then).
+  Meanwhile `state` is the last one known. Patience is the client's business.
+- `detail`, with `needs_input`, `finished` and `ended`: the deciding event's
+  `kind`, `seq` and `ts`, the question or request as `payload`, a failed turn's
+  `error`, an autopilot run's `autopilot`. Never what Claude wrote; read that
+  with `GET /sessions/{id}/messages`.
+- A `job` frame is sent only when something in it changed. When a job changes
+  several times quickly, only the latest state goes out.
+- `result` answers `cancel` with its `id`: `"ok": true`, or `"ok": false` and
+  `error` (the box is offline, the job is unknown or has ended).
+
+---
+
 ## Watches
 
-A watch calls a webhook at every turn boundary of a session.
+A watch calls a webhook at every turn boundary of a session. An agent runtime
+that cannot take webhooks uses the job socket instead.
 
 ### `POST /watches`
 `{"host": "jamail-c1", "session_id": "<sid>", "webhook"?: {...}, "meta"?: {...}, "ack_timeout_secs"?: 900}` →
@@ -438,4 +511,4 @@ Every event is `{seq, ts, kind, ...payload}`.
   `turn_interrupted` (status `awaiting_input`, so a watch fires); send
   `continue`. Autopilot runs go on by themselves.
 - **Server restarted** — clients reconnect, watches and outstanding notifications
-  go on.
+  go on. Job sockets connect again and watch again.

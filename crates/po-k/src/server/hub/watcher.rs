@@ -53,7 +53,7 @@ pub fn origin_from_meta(meta: &Value) -> Value {
 
 /// Keep only what a receiver needs from a deciding event: kind, seq, ts and
 /// the payload po-k attaches for questions / prompts. Never CC prose.
-fn deciding_summary(deciding: &Value) -> Value {
+pub(crate) fn deciding_summary(deciding: &Value) -> Value {
     match deciding {
         Value::Object(o) => serde_json::json!({
             "kind": o.get("kind").cloned().unwrap_or(Value::Null),

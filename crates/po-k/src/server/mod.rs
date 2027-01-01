@@ -1,6 +1,7 @@
 //! `po-k serve`: the one place everything is visible and steered from. It runs
 //! no Claude itself; boxes connect to it ([`client_ws`]), people use the
-//! dashboard ([`ui`]), agents the HTTP API ([`http`]) and webhooks ([`hub`]).
+//! dashboard ([`ui`]), agents the HTTP API ([`http`]), webhooks ([`hub`]) and
+//! the job socket ([`agent_ws`]).
 //!
 //! Another program can run it inside its own: [`start`] gives a router to
 //! mount (under any prefix) and a handle that stops the background work.
@@ -14,6 +15,7 @@ use tokio::task::JoinHandle;
 use crate::auth::{Auth, Token, TokenAuth};
 use crate::config::Config;
 
+pub mod agent_ws;
 pub mod client_ws;
 pub mod db;
 pub mod event_bus;
@@ -36,10 +38,13 @@ pub struct AppState {
     /// What the dashboard tells a person whose boxes are not connected yet.
     /// `None`: the `po-k --server …` command.
     pub client_hint: Option<Arc<str>>,
-    /// How often [`Auth::still_valid`] is asked about each connected box.
+    /// How often [`Auth::still_valid`] is asked about each connected box, and
+    /// [`Auth::api`] about each open job socket.
     pub client_recheck: Duration,
     /// The embedding program's page around the dashboard; `None`: po-k's own.
     pub frame: Option<Arc<dyn ui::Frame>>,
+    /// The job sockets that are open ([`agent_ws`]).
+    pub agents: agent_ws::Agents,
     background: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
@@ -59,6 +64,7 @@ impl AppState {
             client_hint: None,
             client_recheck: Duration::from_secs(60),
             frame: None,
+            agents: Default::default(),
             background: Default::default(),
         })
     }

@@ -59,7 +59,12 @@ pub fn build(state: &AppState) -> Value {
             "slash_commands": false,
             "permission_timeout_secs": null,
         },
-        "websockets": { "/client": "po-k clients (bearer token)", "/ui/ws": "the dashboard (login cookie)" },
+        "websockets": {
+            "/client": "po-k clients (bearer token)",
+            "/ui/ws": "the dashboard (login cookie)",
+            "/agent": "the job socket, for agent runtimes that follow sessions without webhooks (bearer token, as the API); see job_socket",
+        },
+        "job_socket": job_socket(),
         "routes": routes,
         "schemas": {
             "create_session": schema::<pok_proto::CreateRequest>(),
@@ -126,6 +131,39 @@ pub fn build(state: &AppState) -> Value {
             "act on it, then POST /notifications/<notification_id>/ack (otherwise it is re-sent after ack_timeout_secs)",
             "short tasks only: GET /hosts/<box>/sessions/<sid>/wait?since=<cursor>&timeout=120",
             "DELETE /hosts/<box>/sessions/<sid>",
+        ],
+    })
+}
+
+fn job_socket() -> Value {
+    use crate::server::agent_ws;
+    json!({
+        "path": agent_ws::PATH,
+        "proto": agent_ws::PROTO,
+        "auth": "Authorization: Bearer <token>, as the API; 401 before the upgrade. Owner-limited logins are welcome: other owners' sessions are `unknown`. Asked again every minute; when no longer valid: `refused`, then close",
+        "frames": "text, one JSON object each, at most 1 MB; unknown fields and types are ignored",
+        "heartbeat": "both sides ping every 15 s; the server drops a client it has heard nothing from for 45 s, and its watches",
+        "max_jobs": agent_ws::MAX_JOBS,
+        "client": {
+            "hello": { "type": "hello", "proto": 1, "client": "<name and version>" },
+            "watch": { "type": "watch", "jobs": ["<session_id>"] },
+            "unwatch": { "type": "unwatch", "jobs": ["<session_id>"] },
+            "cancel": { "type": "cancel", "id": "<any, echoed>", "job": "<session_id>" },
+        },
+        "server": {
+            "hello": { "type": "hello", "proto": 1, "server": format!("po-k {}", crate::version::VERSION) },
+            "job": { "type": "job", "job": "<session_id>", "state": "working | needs_input | finished | ended | unknown", "cursor": "boundary cursor; 0 for unknown or before the first boundary", "online": "is its box connected", "offline_since": "while offline", "host": "", "name": "", "detail": "needs_input / finished / ended: {kind, seq, ts, payload?, error?, autopilot?}; never what Claude wrote" },
+            "result": { "type": "result", "id": "<the cancel's id>", "ok": "bool", "error": "when not ok" },
+            "refused": { "type": "refused", "error": "", "then": "the server closes" },
+        },
+        "states": { "working": "working", "needs_input": "awaiting_input", "finished": "idle", "ended": "ended", "unknown": "no such session, its box no longer has it, or this login may not see it" },
+        "rules": [
+            "hello first: anything else, or another proto, gets refused and the connection closes",
+            "the state of a job is sent right after it is watched (again after a watch of it again), then whenever a field changes; only the latest state of a quickly changing job goes out",
+            "cursor grows with every new needs_input, finished or ended and survives restarts: remember the last one acted on",
+            "online: false is sent at once, with offline_since; the state stays the last known one",
+            "cancel = POST /sessions/{id}/interrupt",
+            "create sessions with wake: false; after any interruption connect again and watch again",
         ],
     })
 }
@@ -203,6 +241,7 @@ mod tests {
         }
         assert_eq!(v["schemas"]["create_session"]["required"], serde_json::json!(["cwd"]));
         assert_eq!(v["defaults"]["model"], "fable");
+        assert_eq!((v["websockets"]["/agent"].is_string(), v["job_socket"]["path"].as_str(), v["job_socket"]["proto"].as_u64()), (true, Some("/agent"), Some(1)));
         // Every route body key refers to an existing schema.
         for r in super::ROUTES {
             if let Some(b) = r.body {

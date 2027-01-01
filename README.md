@@ -10,7 +10,8 @@ an agent through MCP.
 ```
  Browser ────WebSocket──┐
  Agent ──MCP── po-k mcp ┤ po-k serve ◀──WebSocket── po-k @box-1 ── claude -p, claude -p, …
- webhooks ◀─────────────┘                     ◀──── po-k @box-2 ── claude -p, …
+ Agent runtime ─/agent──┤                     ◀──── po-k @box-2 ── claude -p, …
+ webhooks ◀─────────────┘
 ```
 
 One binary:
@@ -103,6 +104,15 @@ curl -s -H "$H" "$B/sessions/$SID/messages?offset=-1&size=5"       # the answer
 `GET /help` is the full reference; `GET /docs` is its machine-readable twin with
 the JSON Schema of every body. Both are public.
 
+An agent runtime that follows many sessions, and cannot take webhooks, keeps one
+WebSocket open instead: **the job socket**, `GET /agent`, with the same token.
+It watches sessions by id and gets each one's state at once, and again whenever
+it changes: `working`, `needs_input` (with the question), `finished`, `ended`,
+or `unknown`, with a cursor that grows with every outcome. A box that goes away
+is reported at once, and a server that goes away closes the socket. After an
+interruption the client connects again, watches again, and has the truth.
+Sessions are then created with `"wake": false`. `GET /help` has the frames.
+
 ## MCP
 
 An agent such as Hermes runs `po-k mcp` over stdio:
@@ -123,7 +133,8 @@ mcp_servers:
 Typical flow: `hosts` → `connect(host, meta)` once to set where wake-ups go →
 `create(host, cwd, prompt, wake=true)` → do other work → a signed webhook says
 `finished` or `needs_input` → `events` → `answer`, `permission` or `prompt` →
-`ack`. Without a webhook, `wait` blocks for up to 10 minutes.
+`ack`. Without a webhook, `wait` blocks for up to 10 minutes; a client that has
+the job socket (see *HTTP*) passes `wake=false` and follows the session there.
 
 ## What to know
 
@@ -198,7 +209,7 @@ let pok = po_k::server::start(po_k::server::Options {
     auth: Arc::new(MyAuth),            // impl po_k::auth::Auth
     notify_url: None,                  // one ntfy topic hears every session
     client_hint: Some("Boxes connect by themselves.".into()),
-    client_recheck: None,              // ask still_valid every minute
+    client_recheck: None,              // ask still_valid (and api, for job sockets) every minute
     frame: None,                       // or the dashboard inside your page
 }).await?;
 let app = my_router.nest_service("/pok", pok.router());
@@ -207,9 +218,12 @@ let app = my_router.nest_service("/pok", pok.router());
 
 `Auth` answers four questions, from the request head:
 
-- `api`: who calls the HTTP API, as a `Principal` with a `Scope`: `All`, or
-  `Owner(name)` for somebody who sees only the boxes of that owner. The others
-  answer 404; watches, webhooks and notifications answer 403.
+- `api`: who calls the HTTP API and opens the job socket, as a `Principal`
+  with a `Scope`: `All`, or `Owner(name)` for somebody who sees only the boxes
+  of that owner. The others answer 404, and on the job socket their sessions
+  are `unknown`; watches, webhooks and notifications answer 403. For an open job
+  socket it is asked again every `client_recheck`; an `Err` or another
+  `Principal` ends the connection.
 - `dashboard`: who opens the dashboard. `login_url` sends a browser that is
   not signed in to your own sign-in page instead of the token form.
 - `client`: which name and owner a connecting box gets (`ClientGrant`). A box
@@ -217,6 +231,12 @@ let app = my_router.nest_service("/pok", pok.router());
   owner's box left is deleted.
 - `still_valid`: asked every minute while a box is connected; `false` lets it
   go.
+
+Three routes are WebSocket upgrades that stay open for hours: `/client` (boxes),
+`/ui/ws` (the dashboard) and `/agent` (the job socket). Whatever the program puts
+in front of the router, middleware or a proxy, has to let the upgrade through
+(`Upgrade` and `Connection` headers, no body buffering) and must not end long
+requests on a timer.
 
 The dashboard can be a page of yours: give `frame` a `po_k::server::ui::Frame`.
 At every load of the page it returns a `PageFrame` for that request, or `None`
@@ -266,6 +286,13 @@ through `POK_WEB_DIST` (else `crates/pok-web/dist`).
 
 `mise run test` runs everything; the tests start no real Claude.
 `crates/po-k/tests/fixtures/stream/` holds recorded `claude -p` traffic.
+
+## Upgrading from 0.19
+
+Replace the binary on the server and on every box: they have to be the same
+build. New is the job socket, `GET /agent`. A program that embeds po-k lets
+WebSocket upgrades through to it, as to `/client`; `Auth::api` decides who
+opens it.
 
 ## Upgrading from 0.18
 

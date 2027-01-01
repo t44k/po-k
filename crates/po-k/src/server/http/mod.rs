@@ -2,7 +2,8 @@
 //!
 //! `/health`, `/help` and `/docs` are public, the dashboard has its own login
 //! ([`super::ui`]), boxes their own door ([`super::client_ws`]); everything
-//! else asks [`crate::auth::Auth::api`]. The API route list lives in
+//! else asks [`crate::auth::Auth::api`], the job socket ([`super::agent_ws`])
+//! in its handler, which needs the request itself. The API route list lives in
 //! [`routes::ROUTES`], which also feeds `GET /docs`, so the two cannot drift.
 //!
 //! Somebody who sees only some boxes ([`crate::auth::Scope::Owner`]) gets 404
@@ -19,7 +20,7 @@ use pok_proto::Reply;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-use super::{client_ws, ui, AppState};
+use super::{agent_ws, client_ws, ui, AppState};
 use crate::auth::{require_api, Principal};
 
 pub mod body;
@@ -56,9 +57,11 @@ pub fn router(state: AppState) -> Router {
         .route_layer(middleware::from_fn_with_state(state.clone(), scope_guard))
         .route_layer(middleware::from_fn_with_state(state.auth.clone(), require_api));
     // The dashboard authenticates with its own cookie, see `ui`; boxes in
-    // `client_ws`.
+    // `client_ws`; the job socket as the API does, but in `agent_ws`, which
+    // keeps the request head to ask again.
     let own_doors = Router::new()
         .route(pok_proto::CLIENT_WS_PATH, get(client_ws::handler))
+        .route(agent_ws::PATH, get(agent_ws::handler))
         .route(pok_proto::UI_WS_PATH, get(ui::ws))
         .route("/ui/login", post(ui::login))
         .route("/ui/logout", post(ui::logout))
@@ -233,7 +236,7 @@ mod tests {
         for uri in ["/health", "/help", "/docs", "/"] {
             assert_eq!(plain(app.clone(), uri, &[]).await.status(), StatusCode::OK, "{uri}");
         }
-        for uri in ["/sessions", "/hosts", "/client"] {
+        for uri in ["/sessions", "/hosts", "/client", "/agent"] {
             let resp = plain(app.clone(), uri, &[]).await;
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{uri}");
             assert!(body_json(resp).await["error"].as_str().unwrap().contains("Authorization"));

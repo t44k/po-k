@@ -146,6 +146,8 @@ mod tests {
             assert!(crate::server::http::help::HELP_MD.contains(&needle), "help.md lacks {needle:?}");
         }
         assert!(crate::server::http::help::HELP_MD.contains("# po-k HTTP API"));
+        // Mounted beside the table, as the upgrade needs the request itself.
+        assert!(crate::server::http::help::HELP_MD.contains(&format!("GET {}", crate::server::agent_ws::PATH)));
     }
 
     #[test]

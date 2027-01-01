@@ -173,6 +173,8 @@ struct HostState {
     conn: Option<Conn>,
     /// When the connection went away, or the server started without one.
     offline_since: Instant,
+    /// The same as a time of day, for people and the job socket.
+    offline_at: String,
 }
 
 #[derive(Default)]
@@ -205,7 +207,7 @@ impl Fleet {
     pub async fn load(db: Db) -> Result<Self> {
         let mut state = State::default();
         for (info, owner, seen) in db::load_clients(&db).await? {
-            let h = HostState { info: info.clone(), owner, last_seen_at: Some(seen), conn: None, offline_since: Instant::now() };
+            let h = HostState { info: info.clone(), owner, last_seen_at: Some(seen), conn: None, offline_since: Instant::now(), offline_at: now_iso() };
             state.hosts.insert(info.host.clone(), h);
         }
         for row in db::load_sessions(&db).await? {
@@ -234,6 +236,13 @@ impl Fleet {
     pub fn offline_for(&self, name: &str) -> Option<Duration> {
         let s = self.state.lock().unwrap();
         s.hosts.get(name).filter(|h| h.conn.is_none()).map(|h| h.offline_since.elapsed())
+    }
+
+    /// Since when a box has been away, as a time; `None` while it is
+    /// connected (or unknown). After a restart of the server: since then.
+    pub fn offline_since(&self, name: &str) -> Option<String> {
+        let s = self.state.lock().unwrap();
+        s.hosts.get(name).filter(|h| h.conn.is_none()).map(|h| h.offline_at.clone())
     }
 
     pub fn sessions(&self, host: Option<&str>) -> Vec<SessionView> {
@@ -324,6 +333,7 @@ impl Fleet {
                 last_seen_at: Some(now.clone()),
                 conn: Some(c),
                 offline_since: Instant::now(),
+                offline_at: now.clone(),
             };
             s.hosts.insert(host.clone(), state);
             id
@@ -356,6 +366,7 @@ impl Fleet {
             let _ = tx.send(ServerFrame::Watch { sid, on: true });
         }
         self.announce_host(&host);
+        self.wake_sessions_of(&host).await;
         Ok(Accepted { conn, have, frames })
     }
 
@@ -365,11 +376,25 @@ impl Fleet {
             let Some(h) = s.hosts.get_mut(host).filter(|h| h.conn.as_ref().is_some_and(|c| c.id == conn)) else { return };
             h.conn = None; // also answers pending commands: their senders drop
             h.offline_since = Instant::now();
-            h.last_seen_at = Some(now_iso());
+            h.offline_at = now_iso();
+            h.last_seen_at = Some(h.offline_at.clone());
             (h.info.clone(), h.owner.clone())
         };
         log_db(db::save_client(&self.db, &info, owner.as_deref(), &now_iso()).await);
         self.announce_host(host);
+        self.wake_sessions_of(host).await;
+    }
+
+    /// Whoever follows a session of this box hears that the box came or went,
+    /// at once.
+    async fn wake_sessions_of(&self, host: &str) {
+        let sids: Vec<String> = {
+            let s = self.state.lock().unwrap();
+            s.sessions.iter().filter(|(_, r)| r.host == host).map(|(sid, _)| sid.clone()).collect()
+        };
+        for sid in sids {
+            self.bus.notify(&sid).await;
+        }
     }
 
     /// Delete a box's record and every session it had, transcripts included.

@@ -24,6 +24,7 @@ const SOON: Duration = Duration::from_secs(20);
 struct Server {
     addr: SocketAddr,
     db: PathBuf,
+    state: AppState,
     task: JoinHandle<()>,
 }
 
@@ -33,9 +34,9 @@ impl Server {
         state.start_background().await;
         let listener = TcpListener::bind(addr).await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = http::router(state).into_make_service_with_connect_info::<SocketAddr>();
+        let app = http::router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        Server { addr, db: db.into(), task }
+        Server { addr, db: db.into(), state, task }
     }
 }
 
@@ -832,4 +833,315 @@ async fn a_session_says_since_when_and_why() {
     }
     w.call("DELETE", &format!("/sessions/{sid}"), Value::Null).await;
     assert_eq!(view().await["stopped"]["reason"], "ended");
+}
+
+// ---- the job socket, `GET /agent` ----
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+async fn dial_agent(addr: SocketAddr, token: Option<&str>) -> Result<Ws, tokio_tungstenite::tungstenite::Error> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = format!("ws://{addr}/agent").into_client_request().unwrap();
+    if let Some(t) = token {
+        req.headers_mut().insert("authorization", format!("Bearer {t}").parse().unwrap());
+    }
+    tokio_tungstenite::connect_async(req).await.map(|(ws, _)| ws)
+}
+
+/// Synoo's end of the job socket.
+struct Agent {
+    ws: Ws,
+    /// Every frame so far, for failure messages.
+    seen: Vec<Value>,
+}
+
+impl Agent {
+    /// Connected, and greeted.
+    async fn open(addr: SocketAddr) -> Agent {
+        let mut a = Agent::dial(addr).await;
+        a.send(json!({ "type": "hello", "proto": 1, "client": "synoo-test" })).await;
+        let h = a.next().await;
+        assert_eq!((h["type"].as_str(), h["proto"].as_u64()), (Some("hello"), Some(1)), "{h}");
+        a
+    }
+
+    async fn dial(addr: SocketAddr) -> Agent {
+        Agent { ws: dial_agent(addr, Some(TOKEN)).await.unwrap(), seen: Vec::new() }
+    }
+
+    async fn send(&mut self, v: Value) {
+        use tokio_tungstenite::tungstenite::Message;
+        self.ws.send(Message::Text(v.to_string().into())).await.unwrap();
+    }
+
+    async fn watch(&mut self, jobs: &[&str]) {
+        self.send(json!({ "type": "watch", "jobs": jobs })).await;
+    }
+
+    /// The next frame; `Null` once the server has closed.
+    async fn next(&mut self) -> Value {
+        use tokio_tungstenite::tungstenite::Message;
+        // One deadline: the server's pings must not keep it waiting forever.
+        let end = tokio::time::Instant::now() + SOON;
+        loop {
+            let Ok(m) = tokio::time::timeout_at(end, self.ws.next()).await else { panic!("no frame; so far {:#?}", self.seen) };
+            match m {
+                Some(Ok(Message::Text(t))) => {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    self.seen.push(v.clone());
+                    return v;
+                }
+                Some(Ok(Message::Close(_)) | Err(_)) | None => return Value::Null,
+                Some(Ok(_)) => continue,
+            }
+        }
+    }
+
+    /// Read on to the first frame that passes.
+    async fn until(&mut self, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            let v = self.next().await;
+            assert!(!v.is_null(), "closed while waiting for {what}; so far {:#?}", self.seen);
+            if pred(&v) {
+                return v;
+            }
+        }
+    }
+
+    /// The next state of this job that passes.
+    async fn state(&mut self, job: &str, pred: impl Fn(&Value) -> bool) -> Value {
+        self.until(job, |v| v["type"] == "job" && v["job"] == job && pred(v)).await
+    }
+}
+
+fn s(v: &str) -> String {
+    v.to_string()
+}
+
+fn cursor(v: &Value) -> i64 {
+    v["cursor"].as_i64().unwrap_or_else(|| panic!("no cursor: {v}"))
+}
+
+/// Points 1 to 3: the login, the hello, a job nobody has.
+#[tokio::test(flavor = "multi_thread")]
+async fn job_socket_login_hello_and_unknown_jobs() {
+    let w = World::new().await;
+    for token in [None, Some("wrong")] {
+        match dial_agent(w.server.addr, token).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(r)) => assert_eq!(r.status().as_u16(), 401, "{token:?}"),
+            other => panic!("{token:?} got in: {:?}", other.map(|_| ())),
+        }
+    }
+
+    let mut a = Agent::open(w.server.addr).await;
+    assert_eq!(a.seen[0]["server"], format!("po-k {}", po_k::version::VERSION));
+    for (first, error) in [
+        (json!({ "type": "hello", "proto": 99 }), "protocol 99 is not supported; this server speaks 1"),
+        (json!({ "type": "watch", "jobs": ["x"] }), "hello comes first"),
+    ] {
+        let mut b = Agent::dial(w.server.addr).await;
+        b.send(first).await;
+        assert_eq!(b.next().await, json!({ "type": "refused", "error": error }));
+        assert_eq!(b.next().await, Value::Null, "then it closes");
+    }
+
+    a.watch(&["no-such-job"]).await;
+    let v = a.state("no-such-job", |_| true).await;
+    assert_eq!(v, json!({ "type": "job", "job": "no-such-job", "state": "unknown", "cursor": 0, "online": false }));
+    a.send(json!({ "type": "what is this", "jobs": 7 })).await;
+    a.watch(&["no-such-job"]).await;
+    assert_eq!(a.state("no-such-job", |_| true).await["state"], "unknown", "unknown frames are ignored; watching again says it again");
+}
+
+/// Point 4, and the states as the work goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn job_socket_tells_the_state_at_once_and_every_change() {
+    let w = World::new().await;
+    let (s, v) = w.call("POST", "/hosts/box/sessions", json!({ "cwd": w.cwd(), "prompt": "echo done long ago" })).await;
+    assert_eq!(s, 201, "{v}");
+    let old = v["session_id"].as_str().unwrap().to_string();
+    let boundary = w.wait(&old, cursor(&v), "idle").await["boundary_cursor"].as_i64().unwrap();
+    let mut a = Agent::open(w.server.addr).await;
+    a.watch(&[&old]).await;
+    let f = a.state(&old, |_| true).await;
+    assert_eq!((f["state"].as_str(), cursor(&f), f["online"].as_bool()), (Some("finished"), boundary, Some(true)), "{f}");
+    assert_eq!((f["host"].as_str(), f["name"].as_str(), f["detail"]["kind"].as_str()), (Some("box"), Some("work"), Some("stop")), "{f}");
+    assert!(f.get("offline_since").is_none());
+    assert!(!f.to_string().contains("long ago"), "never what Claude wrote: {f}");
+
+    // Nothing has happened in a new one yet: no boundary.
+    let sid = w.create(json!({ "name": "new" })).await;
+    let other = w.create(json!({ "name": "other" })).await;
+    a.watch(&[&sid]).await;
+    let f = a.state(&sid, |_| true).await;
+    assert_eq!((f["state"].as_str(), cursor(&f), f.get("detail")), (Some("finished"), 0, None), "{f}");
+    a.watch(&[&other]).await;
+    a.state(&other, |_| true).await;
+    a.send(json!({ "type": "unwatch", "jobs": [other] })).await;
+
+    let c = w.send(&sid, "sleep 800").await;
+    let working = a.state(&sid, |f| f["state"] == "working").await;
+    assert!(cursor(&working) > c && working.get("detail").is_none(), "{working}");
+    let done = a.state(&sid, |f| f["state"] == "finished").await;
+    assert!(cursor(&done) > cursor(&working), "{done}");
+
+    w.send(&other, "echo nobody listens").await;
+    w.send(&sid, "question").await;
+    let q = a.state(&sid, |f| f["state"] == "needs_input").await;
+    assert!(cursor(&q) > cursor(&done));
+    assert_eq!((q["detail"]["kind"].as_str(), q["detail"]["payload"]["questions"][0]["options"][1]["label"].as_str()), (Some("user_question"), Some("Coffee")), "{q}");
+    w.send(&sid, "tea").await;
+    let answered = a.state(&sid, |f| f["state"] == "finished").await;
+    assert!(cursor(&answered) > cursor(&q));
+
+    w.send(&sid, "fail").await;
+    let failed = a.state(&sid, |f| f["state"] == "finished" && cursor(f) > cursor(&answered)).await;
+    assert!(failed["detail"]["error"].as_str().unwrap().contains("529"), "the error of a failed turn: {failed}");
+
+    w.call("DELETE", &format!("/sessions/{sid}"), Value::Null).await;
+    let ended = a.state(&sid, |f| f["state"] == "ended").await;
+    assert!(cursor(&ended) > cursor(&failed));
+    assert_eq!(a.seen.iter().filter(|f| f["job"] == other.as_str()).count(), 1, "unwatched: {:#?}", a.seen);
+}
+
+/// Points 5 and 8: the box goes and comes back; cancel.
+#[tokio::test(flavor = "multi_thread")]
+async fn job_socket_hears_a_box_go_and_come_back_and_cancels() {
+    let w = World::new().await;
+    let sid = w.create(json!({})).await;
+    let mut a = Agent::open(w.server.addr).await;
+    a.watch(&[&sid]).await;
+    a.state(&sid, |_| true).await;
+
+    w.send(&sid, "sleep 30000").await;
+    let working = a.state(&sid, |f| f["state"] == "working").await;
+    a.send(json!({ "type": "cancel", "id": 7, "job": sid })).await;
+    assert_eq!(a.until("the result", |f| f["type"] == "result").await, json!({ "type": "result", "id": 7, "ok": true }));
+    let stopped = a.state(&sid, |f| f["state"] == "finished").await;
+    assert!(cursor(&stopped) > cursor(&working));
+    assert_eq!(w.last(&sid, "stop").await["interrupted"], true, "cancel is interrupt");
+    assert_eq!(w.get(&format!("/sessions/{sid}")).await["status"], "idle", "the job stays");
+    a.send(json!({ "type": "cancel", "id": "x", "job": "no-such-job" })).await;
+    let r = a.until("the result", |f| f["type"] == "result").await;
+    assert_eq!((r["id"].as_str(), r["ok"].as_bool()), (Some("x"), Some(false)));
+    assert!(r["error"].as_str().unwrap().contains("unknown"), "{r}");
+
+    // The box's client is killed: at once, not after some tick.
+    let World { dir, server, box_, http } = w;
+    let t = std::time::Instant::now();
+    box_.stop().await;
+    let gone = a.state(&sid, |f| f["online"] == false).await;
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert_eq!((gone["state"].as_str(), cursor(&gone)), (Some("finished"), cursor(&stopped)), "the last known state: {gone}");
+    assert!(po_k::util::parse_iso(gone["offline_since"].as_str().unwrap()).is_some(), "{gone}");
+
+    let t = std::time::Instant::now();
+    a.send(json!({ "type": "cancel", "id": 8, "job": sid })).await;
+    let r = a.until("the result", |f| f["type"] == "result").await;
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert_eq!((r["id"].as_u64(), r["ok"].as_bool()), (Some(8), Some(false)), "{r}");
+    assert!(r["error"].as_str().unwrap().contains("not connected"), "{r}");
+
+    let box_ = Box_::start(&dir.path().join("state"), server.addr).await;
+    let back = a.state(&sid, |f| f["online"] == true).await;
+    assert!(back.get("offline_since").is_none(), "{back}");
+    let w = World { dir, server, box_, http };
+    w.until_connected(true).await;
+}
+
+/// Points 6 and 7: what happened while nobody was connected, also across a
+/// restart of the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn job_socket_tells_what_happened_meanwhile() {
+    let mut w = World::new().await;
+    let relay = Relay::start(w.server.addr).await;
+    w.box_.stop().await;
+    w.box_ = Box_::start(&w.dir.path().join("state"), relay.addr).await;
+    eventually("the client behind the relay", || async { w.box_.client.uplink.is_up().then_some(()) }).await;
+    let sid = w.create(json!({})).await;
+
+    let mut a = Agent::open(w.server.addr).await;
+    a.watch(&[&sid]).await;
+    let c = w.send(&sid, "sleep 1000").await;
+    let working = a.state(&sid, |f| f["state"] == "working").await;
+    drop(a);
+    w.wait(&sid, c, "idle").await;
+    let mut a = Agent::open(w.server.addr).await;
+    a.watch(&[&sid]).await;
+    let f = a.state(&sid, |_| true).await;
+    assert_eq!(f["state"], "finished", "{f}");
+    assert!(cursor(&f) > cursor(&working), "{f}");
+
+    // Again, and the work ends while the server is down.
+    w.send(&sid, "sleep 1500").await;
+    let working = a.state(&sid, |f| f["state"] == "working").await;
+    drop(a);
+    relay.cut();
+    w.server.task.abort();
+    let _ = (&mut w.server.task).await;
+    let shared = w.box_.client.shared(&sid).unwrap();
+    eventually("the work to finish", || async { (!shared.log.lock().unwrap().status().in_turn()).then_some(()) }).await;
+    w.server = Server::start(&w.server.db.clone(), "127.0.0.1:0").await;
+    relay.restore(w.server.addr);
+    w.until_connected(true).await;
+
+    let mut a = Agent::open(w.server.addr).await;
+    a.watch(&[&sid]).await;
+    let f = a.state(&sid, |f| f["state"] == "finished").await;
+    assert!(cursor(&f) > cursor(&working), "{f}");
+    assert_eq!(cursor(&f), w.get(&format!("/sessions/{sid}/status")).await["boundary_cursor"].as_i64().unwrap());
+    relay.accept.abort();
+}
+
+/// Point 9: a client that stops answering, pongs included, is dropped after
+/// 45 s, and its watches with it. The server pinged meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn job_socket_drops_a_silent_client() {
+    use tokio::io::AsyncReadExt;
+    let w = World::new().await;
+    let sid = w.create(json!({})).await;
+    let mut a = Agent::open(w.server.addr).await;
+    a.watch(&[&sid, "no-such-job"]).await;
+    let mut told = Vec::new();
+    while told.len() < 2 {
+        told.push(a.until("a state", |f| f["type"] == "job").await["job"].as_str().unwrap().to_string());
+    }
+    let mut want = vec![s("no-such-job"), sid.clone()];
+    told.sort();
+    want.sort();
+    assert_eq!(told, want);
+    let agents = w.server.state.agents.clone();
+    assert_eq!((agents.connections(), agents.jobs()), (1, 2));
+
+    // From here on nobody reads, so not even a pong goes back.
+    let silent = std::time::Instant::now();
+    while agents.connections() > 0 {
+        assert!(silent.elapsed() < Duration::from_secs(60), "still connected");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let after = silent.elapsed();
+    assert!(after > Duration::from_secs(43) && after < Duration::from_secs(50), "dropped after {after:?}");
+    assert_eq!(agents.jobs(), 0, "its watches went with it");
+
+    let tokio_tungstenite::MaybeTlsStream::Plain(tcp) = a.ws.get_mut() else { unreachable!() };
+    let mut rest = Vec::new();
+    tokio::time::timeout(SOON, tcp.read_to_end(&mut rest)).await.unwrap().unwrap();
+    let ops = opcodes(&rest);
+    assert!(ops.iter().filter(|o| **o == 0x9).count() >= 2, "a ping every 15 s: {ops:?}");
+    assert_eq!(ops.last(), Some(&0x8), "a close: {ops:?}");
+}
+
+/// The opcodes of the frames a server sent (they are not masked).
+fn opcodes(mut b: &[u8]) -> Vec<u8> {
+    let mut ops = Vec::new();
+    while b.len() >= 2 {
+        let (head, len) = match b[1] & 0x7f {
+            126 => (4, u16::from_be_bytes([b[2], b[3]]) as usize),
+            127 => (10, u64::from_be_bytes(b[2..10].try_into().unwrap()) as usize),
+            n => (2, n as usize),
+        };
+        ops.push(b[0] & 0x0f);
+        b = &b[(head + len).min(b.len())..];
+    }
+    ops
 }

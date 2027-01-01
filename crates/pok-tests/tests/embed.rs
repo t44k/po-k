@@ -24,6 +24,7 @@ const SOON: Duration = Duration::from_secs(20);
 /// dashboard: `cookie: who=<name>`. Boxes: `Bearer box:<name>:<owner>`.
 #[derive(Default)]
 struct Owners {
+    /// Boxes, and people, no longer let in.
     withdrawn: Mutex<HashSet<String>>,
 }
 
@@ -37,7 +38,11 @@ fn person(name: &str) -> Result<Principal, Denied> {
 
 impl Auth for Owners {
     fn api(&self, req: &Parts) -> Result<Principal, Denied> {
-        person(bearer(&req.headers).unwrap_or_default())
+        let name = bearer(&req.headers).unwrap_or_default();
+        match self.withdrawn.lock().unwrap().contains(name) {
+            true => Err(Denied::unauthorized("signed out")),
+            false => person(name),
+        }
     }
 
     fn dashboard(&self, req: &Parts) -> Result<Principal, Denied> {
@@ -357,4 +362,87 @@ async fn the_agent_tools_serve_an_embedder() {
     assert_eq!(bobs["isError"], true, "{bobs}");
     assert!(tools("root").call_tool("watches", json!({})).await.unwrap()["isError"] == false);
     assert!(matches!(ann.call_tool("nope", json!({})).await, Err(po_k::mcp::ToolError::UnknownTool(_))));
+}
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// The job socket under the prefix, with a person's login, greeted.
+async fn job_socket(w: &World, who: &str) -> Ws {
+    let mut req = format!("ws://{}/pok/agent", w.addr).into_client_request().unwrap();
+    req.headers_mut().insert("authorization", format!("Bearer {who}").parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    ws.send(text(json!({ "type": "hello", "proto": 1 }))).await.unwrap();
+    assert_eq!(frame(&mut ws).await["type"], "hello");
+    ws
+}
+
+fn text(v: Value) -> Message {
+    Message::Text(v.to_string().into())
+}
+
+/// The next text frame; `Null` when closed.
+async fn frame(ws: &mut Ws) -> Value {
+    let end = tokio::time::Instant::now() + SOON;
+    loop {
+        match tokio::time::timeout_at(end, ws.next()).await.expect("a frame") {
+            Some(Ok(Message::Text(t))) => return serde_json::from_str(&t).unwrap(),
+            Some(Ok(Message::Close(_)) | Err(_)) | None => return Value::Null,
+            Some(Ok(_)) => {}
+        }
+    }
+}
+
+fn watch(jobs: &[&str]) -> Message {
+    text(json!({ "type": "watch", "jobs": jobs }))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_follows_their_own_job_on_the_job_socket() {
+    let w = World::new().await;
+    let _a = w.start_box("a1", "ann", "a").await;
+    eventually("ann's box", || async { (w.hosts("ann").await == [(s("a1"), true)]).then_some(()) }).await;
+    let (_, v) = w.call("ann", "POST", "/hosts/a1/sessions", json!({ "cwd": w.cwd(), "prompt": "echo hi" })).await;
+    let sid = v["session_id"].as_str().unwrap().to_string();
+    let (_, v) = w.call("ann", "GET", &format!("/sessions/{sid}/wait?since=0&timeout=20"), Value::Null).await;
+    assert_eq!(v["status"], "idle", "{v}");
+
+    let mut req = format!("ws://{}/pok/agent", w.addr).into_client_request().unwrap();
+    req.headers_mut().insert("authorization", "Bearer nobody".parse().unwrap());
+    assert!(tokio_tungstenite::connect_async(req).await.is_err(), "nobody gets in");
+
+    // An owner-limited login is welcome here, unlike at /watches.
+    let mut ws = job_socket(&w, "ann").await;
+    ws.send(watch(&[&sid])).await.unwrap();
+    let f = frame(&mut ws).await;
+    assert_eq!((f["job"].as_str(), f["state"].as_str(), f["host"].as_str(), f["online"].as_bool()), (Some(sid.as_str()), Some("finished"), Some("a1"), Some(true)), "{f}");
+    assert_eq!(f["cursor"], v["boundary_cursor"], "{f}");
+
+    // Her login is withdrawn: the socket ends within a recheck.
+    w.owners.withdrawn.lock().unwrap().insert("ann".into());
+    assert_eq!(frame(&mut ws).await, json!({ "type": "refused", "error": "this login is no longer valid" }));
+    assert_eq!(frame(&mut ws).await, Value::Null);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_owners_job_is_unknown_on_the_job_socket() {
+    let w = World::new().await;
+    let _a = w.start_box("a1", "ann", "a").await;
+    let _b = w.start_box("b1", "bob", "b").await;
+    eventually("both boxes", || async { (w.hosts("root").await.len() == 2).then_some(()) }).await;
+    let (_, v) = w.call("bob", "POST", "/hosts/b1/sessions", json!({ "cwd": w.cwd() })).await;
+    let bobs = v["session_id"].as_str().unwrap().to_string();
+
+    let mut ws = job_socket(&w, "ann").await;
+    ws.send(watch(&[&bobs])).await.unwrap();
+    assert_eq!(frame(&mut ws).await, json!({ "type": "job", "job": bobs, "state": "unknown", "cursor": 0, "online": false }), "not forbidden: unknown");
+    ws.send(text(json!({ "type": "cancel", "id": 1, "job": bobs }))).await.unwrap();
+    let r = frame(&mut ws).await;
+    assert_eq!((r["type"].as_str(), r["ok"].as_bool()), (Some("result"), Some(false)), "{r}");
+    assert!(!r.to_string().contains("b1"), "{r}");
+
+    // root sees it.
+    let mut ws = job_socket(&w, "root").await;
+    ws.send(watch(&[&bobs])).await.unwrap();
+    let f = frame(&mut ws).await;
+    assert_eq!((f["state"].as_str(), f["host"].as_str()), (Some("finished"), Some("b1")), "{f}");
 }
